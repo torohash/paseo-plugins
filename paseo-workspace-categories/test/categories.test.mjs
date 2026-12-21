@@ -10,8 +10,28 @@ import {
 } from "../client/model.ts";
 
 test("new installations start with no categories and all sections expanded", () => {
-  assert.deepEqual(categorySettings.schema.parse({}), { categories: [] });
+  assert.deepEqual(categorySettings.schema.parse({}), {
+    categories: [],
+    uncategorizedName: "未分類",
+  });
   assert.deepEqual(layoutSettings.schema.parse({}), { collapsed: [] });
+});
+
+test("existing host settings keep assignments and gain the default 未分類 name", () => {
+  const categories = [{ id: "a", name: "開発" }];
+  assert.deepEqual(categorySettings.schema.parse({ categories }), {
+    categories,
+    uncategorizedName: "未分類",
+  });
+});
+
+test("a renamed 未分類 survives saving and loading with its whitespace trimmed", () => {
+  const values = categorySettings.schema.parse({ uncategorizedName: "  受信箱　" });
+  assert.equal(categorySettings.schema.parse(values).uncategorizedName, "受信箱");
+});
+
+test("blank 未分類 names cannot be saved", () => {
+  assert.equal(categorySettings.schema.safeParse({ uncategorizedName: "　 " }).success, false);
 });
 
 test("blank category names cannot be saved", () => {
