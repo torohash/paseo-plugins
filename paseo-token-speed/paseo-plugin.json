@@ -1,0 +1,6 @@
+{
+  "id": "paseo-token-speed",
+  "name": "Token Speed",
+  "description": "Live estimated reply speed above the composer. Tap to see characters per second.",
+  "requirements": { "paseo": ">=0.21.1" }
+}
