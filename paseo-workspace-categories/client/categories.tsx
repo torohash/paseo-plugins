@@ -1,6 +1,5 @@
 import {
   DndContext,
-  MouseSensor,
   TouchSensor,
   pointerWithin,
   useDraggable,
@@ -50,19 +49,20 @@ import {
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { hasCoarsePointer } from "./web";
+import { hasCoarsePointer, RowMouseSensor } from "./web";
 
 type ProjectMenu = { kind: "project"; reference: ProjectRef; name: string };
 
 function useRowDrag(reference: ProjectRef | WorkspaceRef | null, categoryId: string | null) {
-  const { setNodeRef, listeners, isDragging } = useDraggable({
+  const { setNodeRef, setActivatorNodeRef, listeners, isDragging } = useDraggable({
     // Overrides can put the same project header in multiple sections.
     id: JSON.stringify([categoryId, reference?.kind, reference?.key]),
     data: { reference },
     disabled: !reference,
   });
   return {
-    props: { ref: setNodeRef as unknown as Ref<View>, ...listeners },
+    ref: setNodeRef as unknown as Ref<View>,
+    handle: { ref: setActivatorNodeRef as unknown as Ref<View>, ...listeners },
     isDragging,
   };
 }
@@ -190,24 +190,26 @@ function WorkspaceRow({
   );
   return (
     <View
+      ref={drag.ref}
       onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
       onPointerLeave={() => setHovered(false)}
       style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
     >
-      <Pressable
-        {...drag.props}
-        aria-selected={selected}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        hitSlop={{ top: 1, bottom: 1 }}
-        style={({ pressed }) => rowStyle(pressed)}
-        accessibilityLabel={label ? `${target}、${label}` : target}
-        accessibilityHint={web ? "ドラッグでカテゴリを移動" : "長押しでカテゴリを移動"}
-        onPress={() => tree.open(workspace)}
-        onLongPress={web ? undefined : () => tree.showMenu({ reference, kind: "move" })}
-      >
-        {content}
-      </Pressable>
+      <View {...drag.handle}>
+        <Pressable
+          aria-selected={selected}
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          hitSlop={{ top: 1, bottom: 1 }}
+          style={({ pressed }) => rowStyle(pressed)}
+          accessibilityLabel={label ? `${target}、${label}` : target}
+          accessibilityHint={web ? "ドラッグでカテゴリを移動" : "長押しでカテゴリを移動"}
+          onPress={() => tree.open(workspace)}
+          onLongPress={web ? undefined : () => tree.showMenu({ reference, kind: "move" })}
+        >
+          {content}
+        </Pressable>
+      </View>
       <View style={[horizontal, { position: "absolute", right: 2 }]}>
         {showArchive && (
           <Action
@@ -271,70 +273,72 @@ function Project({
   return (
     <View style={{ paddingBottom: metrics.groupPadding }}>
       <View
+        ref={drag.ref}
         onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
         onPointerLeave={() => setHovered(false)}
         style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
       >
-        <Pressable
-          {...drag.props}
-          onLongPress={
-            !web && ref ? () => tree.showMenu({ kind: "project", reference: ref, name }) : undefined
-          }
-          accessibilityRole="button"
-          accessibilityLabel={name}
-          accessibilityState={{ expanded }}
-          aria-expanded={expanded}
-          onPress={() => tree.toggle(key)}
-          disabled={tree.saving}
-          style={({ pressed }) => ({
-            ...row,
-            opacity: drag.isDragging ? 0.5 : 1,
-            minHeight: metrics.groupHeight,
-            backgroundColor: pressed ? colors.selected : hovered ? colors.hover : undefined,
-          })}
-        >
-          {({ pressed }) => (
-            <>
-              <View style={[centered, { height: metrics.titleLine, width: metrics.icon }]}>
-                <View style={{ width: metrics.icon, height: metrics.icon }}>
-                  {ref ? (
-                    <ProjectIcon project={ref} displayName={name} size={metrics.icon} />
-                  ) : (
-                    <Icon name="Folder" size={metrics.icon} color={colors.foregroundMuted} />
-                  )}
-                  {!expanded && (
-                    <CollapsedBadge
-                      group={group}
-                      tree={tree}
-                      backdrop={pressed ? colors.selected : hovered ? colors.hover : colors.sidebar}
-                    />
-                  )}
+        <View {...drag.handle}>
+          <Pressable
+            onLongPress={
+              !web && ref ? () => tree.showMenu({ kind: "project", reference: ref, name }) : undefined
+            }
+            accessibilityRole="button"
+            accessibilityLabel={name}
+            accessibilityState={{ expanded }}
+            aria-expanded={expanded}
+            onPress={() => tree.toggle(key)}
+            disabled={tree.saving}
+            style={({ pressed }) => ({
+              ...row,
+              opacity: drag.isDragging ? 0.5 : 1,
+              minHeight: metrics.groupHeight,
+              backgroundColor: pressed ? colors.selected : hovered ? colors.hover : undefined,
+            })}
+          >
+            {({ pressed }) => (
+              <>
+                <View style={[centered, { height: metrics.titleLine, width: metrics.icon }]}>
+                  <View style={{ width: metrics.icon, height: metrics.icon }}>
+                    {ref ? (
+                      <ProjectIcon project={ref} displayName={name} size={metrics.icon} />
+                    ) : (
+                      <Icon name="Folder" size={metrics.icon} color={colors.foregroundMuted} />
+                    )}
+                    {!expanded && (
+                      <CollapsedBadge
+                        group={group}
+                        tree={tree}
+                        backdrop={pressed ? colors.selected : hovered ? colors.hover : colors.sidebar}
+                      />
+                    )}
+                  </View>
                 </View>
-              </View>
-              <Text
-                numberOfLines={1}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  color: colors.foregroundMuted,
-                  fontWeight: "500",
-                  fontSize: metrics.groupFont,
-                  lineHeight: metrics.textLine,
-                  marginRight: ref ? metrics.actionSize + 2 : 0,
-                }}
-              >
-                {name}
-              </Text>
-              <View style={{ marginRight: metrics.chevronMargin }}>
-                <Icon
-                  name={expanded ? "ChevronDown" : "ChevronRight"}
-                  size={metrics.chevron}
-                  color={colors.foregroundMuted}
-                />
-              </View>
-            </>
-          )}
-        </Pressable>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    color: colors.foregroundMuted,
+                    fontWeight: "500",
+                    fontSize: metrics.groupFont,
+                    lineHeight: metrics.textLine,
+                    marginRight: ref ? metrics.actionSize + 2 : 0,
+                  }}
+                >
+                  {name}
+                </Text>
+                <View style={{ marginRight: metrics.chevronMargin }}>
+                  <Icon
+                    name={expanded ? "ChevronDown" : "ChevronRight"}
+                    size={metrics.chevron}
+                    color={colors.foregroundMuted}
+                  />
+                </View>
+              </>
+            )}
+          </Pressable>
+        </View>
         {ref && !showCreateRow && (hovered || metrics.touch) && (
           <View style={{ position: "absolute", right: chevronInset + metrics.chevron + 2 }}>
             <Action
@@ -558,7 +562,7 @@ export function Categories(view: PluginSidebarViewProps) {
   const toast = useToast();
   const projects = useProjects({ groupBy: (project) => project.displayName });
   const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(RowMouseSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
   );
   const [edit, setEdit] = useState<Edit | null>(null);
