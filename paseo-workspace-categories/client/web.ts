@@ -4,9 +4,9 @@ import {
   type DataRef,
   type DroppableContainer,
   type SensorProps,
-  type UniqueIdentifier,
 } from "@dnd-kit/core";
 import { AppState, Platform } from "react-native";
+import { dropTarget, type DropTarget, type SortableSlot } from "./model";
 
 interface BrowserWindow extends EventTarget {
   document: {
@@ -41,10 +41,13 @@ export function subscribeFocus(update: () => void) {
 
 type Point = { x: number; y: number };
 
-export type DropTarget =
-  { kind: "category"; id: string | null } | { kind: "row"; id: UniqueIdentifier; index: number };
+interface SlotNode {
+  contains(element: unknown): boolean;
+  getBoundingClientRect(): { top: number; bottom: number };
+  offsetTop: number;
+}
 
-// A workspace update can move a header without resizing it. dnd-kit's cached
+// A workspace update can move a section without resizing it. dnd-kit's cached
 // rectangle then still covers the previous position. Hit-test the visible DOM.
 function targetAt(
   containers: DroppableContainer[],
@@ -53,27 +56,39 @@ function targetAt(
 ): DropTarget | undefined {
   const { document } = globalThis as unknown as BrowserWindow;
   const hit = document.elementFromPoint(x, y);
-  const source = active.current?.sortable;
-  for (const { node, data, id } of containers) {
-    const slot = node.current as {
-      contains(element: unknown): boolean;
-      getBoundingClientRect(): { bottom: number };
-    } | null;
-    const sortable = data.current?.sortable;
-    if (sortable && sortable.containerId !== source?.containerId) continue;
-    if (!slot?.contains(hit)) continue;
-    if (!sortable) return { kind: "category", id: data.current?.categoryId };
-    // A slot includes its trailing gap. Moving upwards into that gap inserts
-    // after this neighbour, whereas dropping on the neighbour inserts before it.
-    if (
-      sortable.index < source.index &&
-      y >= slot.getBoundingClientRect().bottom - data.current?.gap
-    ) {
-      const index = sortable.index + 1;
-      return { kind: "row", id: sortable.items[index], index };
+  if (!hit || !active.current) return;
+  const source = active.current as SortableSlot;
+  let section: { node: SlotNode; id: string | null; header: boolean } | undefined;
+  let row: { node: SlotNode; slot: SortableSlot } | undefined;
+  for (const { node, data } of containers) {
+    const element = node.current as SlotNode | null;
+    if (!data.current || !element?.contains(hit)) continue;
+    if (!data.current.sortable) {
+      section = {
+        node: element,
+        id: data.current.categoryId,
+        header: data.current.header.current.contains(hit),
+      };
+      continue;
     }
-    return { kind: "row", id, index: sortable.index };
+    const slot = data.current as SortableSlot;
+    // A project slot wraps its workspace slots. Match the dragged level
+    // regardless of which droppable registered first.
+    if ((slot.projectKey && source.projectKey) || (!slot.projectKey && !row)) {
+      row = { node: element, slot };
+    }
   }
+  if (!section) return;
+  if (!row) return dropTarget(source, section.id, section.header);
+  // Use scroll content coordinates for the insertion line.
+  const origin = section.node.getBoundingClientRect().top - section.node.offsetTop;
+  const { top, bottom } = row.node.getBoundingClientRect();
+  return dropTarget(source, section.id, section.header, {
+    slot: row.slot,
+    top: top - origin,
+    bottom: bottom - origin,
+    y: y - origin,
+  });
 }
 
 export const rowCollision: CollisionDetection = ({

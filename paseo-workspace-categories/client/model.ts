@@ -1,3 +1,5 @@
+import type { UniqueIdentifier } from "@dnd-kit/core";
+import { arrayMove, type SortableData } from "@dnd-kit/sortable";
 import {
   defineSettings,
   type PluginAgentSnapshot,
@@ -43,6 +45,86 @@ export function saveOrder(layout: Layout, scope: string, keys: string[]): Layout
   const visible = new Set(keys);
   const hidden = layout.order[scope]?.filter((key) => !visible.has(key)) ?? [];
   return { ...layout, order: { ...layout.order, [scope]: [...keys, ...hidden] } };
+}
+
+export interface RowData {
+  reference: ProjectRef | WorkspaceRef | null;
+  categoryId: string | null;
+  projectKey?: string;
+  scope: string;
+  keys: string[];
+  gap: number;
+}
+
+export type SortableSlot = RowData & SortableData;
+
+export type DropTarget =
+  | { kind: "row"; id: UniqueIdentifier; index: number }
+  | {
+      kind: "category";
+      id: string | null;
+      insert?: { scope: string; keys: string[]; key: string; index: number; top: number };
+    };
+
+function insertionKey(source: SortableSlot, slot: SortableSlot) {
+  if (source.projectKey === slot.projectKey) return source.keys[source.sortable.index];
+
+  // A workspace can position a newly visible group, never an existing one.
+  const group = source.projectKey;
+  if (!group || slot.projectKey || slot.keys.includes(group)) return;
+  // Clearing an override restores inheritance. An assigned project stays out of 未分類.
+  if (slot.categoryId === null && group !== "no-project") return;
+  return group;
+}
+
+export function dropTarget(
+  source: SortableSlot,
+  categoryId: string | null,
+  header: boolean,
+  row?: { slot: SortableSlot; top: number; bottom: number; y: number },
+): DropTarget | undefined {
+  const category = { kind: "category", id: categoryId } as const;
+  if (header) return category;
+  if (source.categoryId === categoryId) {
+    if (row?.slot.sortable.containerId !== source.sortable.containerId) return;
+    const { slot, bottom, y } = row;
+    const { index, items } = slot.sortable;
+    // A slot includes its trailing gap. Moving upwards into it inserts after
+    // this neighbour, whereas dropping on the neighbour inserts before it.
+    const to = index < source.sortable.index && y >= bottom - slot.gap ? index + 1 : index;
+    return { kind: "row", id: items[to], index: to };
+  }
+  if (!row) return category;
+  const { slot, top, bottom, y } = row;
+  const key = insertionKey(source, slot);
+  if (key === undefined) return category;
+  const after = y >= (top + bottom - slot.gap) / 2;
+  const index = slot.sortable.index + (after ? 1 : 0);
+  return {
+    ...category,
+    insert: {
+      scope: slot.scope,
+      keys: slot.keys,
+      key,
+      index,
+      top: (after ? bottom : top) - (index ? slot.gap / 2 : 0),
+    },
+  };
+}
+
+export function orderForDrop(layout: Layout, source: SortableSlot, target: DropTarget) {
+  if (target.kind === "row") {
+    if (source.sortable.index === target.index) return;
+    const keys = arrayMove(source.keys, source.sortable.index, target.index);
+    return saveOrder(layout, source.scope, keys);
+  }
+  if (!target.insert) return;
+  const { scope, keys, key, index } = target.insert;
+  // An override may already show the project at the destination.
+  const next = keys.filter((item) => item !== key);
+  const previous = keys.indexOf(key);
+  next.splice(previous >= 0 && previous < index ? index - 1 : index, 0, key);
+  return saveOrder(layout, scope, next);
 }
 
 export type Moves = ReadonlyMap<string, string | null>;

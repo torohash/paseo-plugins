@@ -5,9 +5,11 @@ import {
   assignProject,
   collapseKey,
   deleteCategory,
+  dropTarget,
   layoutSettings,
   categoryIndex,
   orderedRows,
+  orderForDrop,
   projectQuery,
   relativeTime,
   saveOrder,
@@ -183,6 +185,122 @@ test("sorting one project's visible rows keeps the order of overrides in a diffe
     { key: "d" },
     { key: "c" },
   ]);
+});
+
+function slot(categoryId, keys, index, projectKey) {
+  const scope = projectKey ? `workspaces:${projectKey}` : `projects:${categoryId ?? ""}`;
+  return {
+    categoryId,
+    projectKey,
+    scope,
+    keys,
+    gap: projectKey ? 2 : 14,
+    sortable: { containerId: `${categoryId}:${scope}`, items: keys, index },
+  };
+}
+
+const project = slot("a", ["p"], 0);
+const workspace = slot("a", ["first", "second", "last"], 2, "p");
+const layout = layoutSettings.schema.parse({ order: { "projects:a": ["p"] } });
+
+test("an empty destination or its padding moves the row without prescribing an order", () => {
+  const target = dropTarget(project, "b", false);
+  assert.deepEqual(target, { kind: "category", id: "b" });
+  assert.equal(orderForDrop(layout, project, target), undefined);
+});
+
+test("dropping on the current header can explicitly override an inherited category", () => {
+  assert.deepEqual(dropTarget(workspace, "a", true), { kind: "category", id: "a" });
+});
+
+test("padding in the source section does not set a workspace override", () => {
+  assert.equal(dropTarget(workspace, "a", false), undefined);
+});
+
+test("another project in the same section cannot take a workspace", () => {
+  const row = { slot: slot("a", ["p", "q"], 1), top: 50, bottom: 130, y: 70 };
+  assert.equal(dropTarget(workspace, "a", false, row), undefined);
+});
+
+test("the gap directly above the source requires no save", () => {
+  const row = { slot: slot("a", workspace.keys, 1, "p"), top: 38, bottom: 76, y: 75 };
+  const target = dropTarget(workspace, "a", false, row);
+  assert.equal(orderForDrop(layout, workspace, target), undefined);
+});
+
+test("dragging down to a gap inserts after the row above it", () => {
+  const first = slot("a", workspace.keys, 0, "p");
+  const row = { slot: slot("a", workspace.keys, 1, "p"), top: 38, bottom: 76, y: 75 };
+  const target = dropTarget(first, "a", false, row);
+  assert.deepEqual(orderForDrop(layout, first, target).order["workspaces:p"], [
+    "second", "first", "last",
+  ]);
+});
+
+for (const [y, index, order] of [
+  [35, 0, ["last", "first", "second"]],
+  [36, 1, ["first", "last", "second"]],
+]) {
+  test(`an upward drag at y=${y} in the same list reorders at index ${index}`, () => {
+    const row = { slot: slot("a", workspace.keys, 0, "p"), top: 0, bottom: 38, y };
+    const target = dropTarget(workspace, "a", false, row);
+    assert.deepEqual(target, { kind: "row", id: workspace.keys[index], index });
+    assert.deepEqual(orderForDrop(layout, workspace, target).order["workspaces:p"], order);
+  });
+}
+
+test("a project enters the destination gap without overwriting its previous category order", () => {
+  const row = { slot: slot("b", ["q", "r"], 0), top: 0, bottom: 90, y: 86 };
+  const target = dropTarget(project, "b", false, row);
+  assert.equal(target.id, "b");
+  assert.deepEqual(orderForDrop(layout, project, target).order, {
+    "projects:a": ["p"],
+    "projects:b": ["q", "p", "r"],
+  });
+});
+
+test("an already visible project moves to the requested slot without duplicating its override group", () => {
+  const row = { slot: slot("b", ["p", "q", "r"], 2), top: 160, bottom: 240, y: 162 };
+  const target = dropTarget(project, "b", false, row);
+  assert.deepEqual(orderForDrop(layout, project, target).order["projects:b"], ["q", "p", "r"]);
+});
+
+test("a workspace joins its own project's overrides while keeping hidden siblings in order", () => {
+  const initial = saveOrder(layout, "workspaces:p", ["second", "last", "first"]);
+  const row = { slot: slot("b", ["x", "y"], 0, "p"), top: 0, bottom: 38, y: 37 };
+  const target = dropTarget(workspace, "b", false, row);
+  assert.equal(target.id, "b");
+  assert.deepEqual(orderForDrop(initial, workspace, target).order["workspaces:p"], [
+    "x", "last", "y", "second", "first",
+  ]);
+});
+
+test("a workspace can position its newly visible project group in a destination gap", () => {
+  const row = { slot: slot("b", ["q", "r"], 0), top: 0, bottom: 80, y: 72 };
+  const target = dropTarget(workspace, "b", false, row);
+  assert.deepEqual(orderForDrop(layout, workspace, target).order["projects:b"], ["q", "p", "r"]);
+});
+
+test("a workspace move never reorders an existing destination project group", () => {
+  const row = { slot: slot("b", ["p", "q"], 1), top: 80, bottom: 160, y: 159 };
+  assert.deepEqual(dropTarget(workspace, "b", false, row), { kind: "category", id: "b" });
+});
+
+test("a different project's workspace accepts a category move only", () => {
+  const row = { slot: slot("b", ["x", "y"], 0, "q"), top: 0, bottom: 38, y: 18 };
+  assert.deepEqual(dropTarget(workspace, "b", false, row), { kind: "category", id: "b" });
+});
+
+test("resetting an override does not insert the assigned project into 未分類", () => {
+  const row = { slot: slot(null, ["q"], 0), top: 0, bottom: 80, y: 70 };
+  assert.deepEqual(dropTarget(workspace, null, false, row), { kind: "category", id: null });
+});
+
+test("a workspace without a project can place its group when returning to 未分類", () => {
+  const unowned = slot("a", ["w"], 0, "no-project");
+  const row = { slot: slot(null, ["q"], 0), top: 0, bottom: 80, y: 5 };
+  const target = dropTarget(unowned, null, false, row);
+  assert.deepEqual(orderForDrop(layout, unowned, target).order["projects:"], ["no-project", "q"]);
 });
 
 for (const [minutes, label] of [
