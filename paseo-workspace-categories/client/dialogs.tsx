@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Pressable, Text } from "react-native";
-import { ArchiveWarningsError, workspaceCategory, type Moves, type WorkspaceAction } from "./model";
+import { workspaceCategory, workspaceTarget, type Moves, type WorkspaceAction } from "./model";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useWorkspace, type SettingsState, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
@@ -26,7 +26,7 @@ function EditDialog({
   title: string;
   label: string;
   initialName: string;
-  confirmation?: { message: string; button: string };
+  confirmation?: { message: string; button: string; warnings?: string[] };
   pending: boolean;
   error: string | null;
   save: (name: string) => Promise<void>;
@@ -47,7 +47,9 @@ function EditDialog({
         if (!open && !pending) close();
       }}
     >
-      <Modal.Content>
+      <Modal.Content
+        contentContainerStyle={confirmation?.warnings ? { padding: 16, gap: 12 } : undefined}
+      >
         {confirmation ? (
           <Text style={text}>{confirmation.message}</Text>
         ) : (
@@ -69,6 +71,11 @@ function EditDialog({
             onSubmitEditing={submit}
           />
         )}
+        {confirmation?.warnings?.map((warning, index) => (
+          <Text key={index} style={{ ...text, color: colors.foregroundMuted }}>
+            {warning}
+          </Text>
+        ))}
         {error && (
           <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
             {error}
@@ -90,6 +97,21 @@ function EditDialog({
             {confirmation?.button ?? "保存"}
           </Text>
         </Pressable>
+        {confirmation?.warnings && (
+          <Pressable
+            accessibilityRole="button"
+            disabled={pending}
+            onPress={close}
+            style={({ pressed }) => ({
+              alignItems: "center",
+              padding: 12,
+              borderRadius: 8,
+              backgroundColor: pressed ? colors.surface2 : colors.surface1,
+            })}
+          >
+            <Text style={text}>キャンセル</Text>
+          </Pressable>
+        )}
       </Modal.Content>
     </Modal>
   );
@@ -147,11 +169,15 @@ export function CategoryDialog({
   );
 }
 
-export type WorkspaceMenu = { reference: WorkspaceRef; kind: "menu" | "move" | "archive" };
+export type WorkspaceMenu =
+  | { reference: WorkspaceRef; kind: "menu" | "move" }
+  | { reference: WorkspaceRef; kind: "archive"; warnings: string[] };
 
 export function WorkspaceDialog({
   theme,
   menu,
+  hostLabel,
+  archive,
   categories,
   uncategorizedName,
   moves,
@@ -159,6 +185,8 @@ export function WorkspaceDialog({
   close,
 }: DialogProps & {
   menu: WorkspaceMenu;
+  hostLabel: string | null;
+  archive: (ref: WorkspaceRef, force?: boolean) => Promise<void>;
   categories: Category[];
   uncategorizedName: string;
   moves: Moves;
@@ -169,8 +197,6 @@ export function WorkspaceDialog({
   const [kind, setKind] = useState<WorkspaceMenu["kind"] | "rename">(menu.kind);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [warnings, setWarnings] = useState<string[] | null>(null);
-  const attempted = useRef(false);
 
   async function run(action: WorkspaceAction) {
     if (!workspace || pending) return;
@@ -180,81 +206,31 @@ export function WorkspaceDialog({
       await perform(reference, action);
       close();
     } catch (error) {
-      if (error instanceof ArchiveWarningsError) {
-        setWarnings(error.warnings);
-        setPending(false);
-        return;
-      }
       setError(error instanceof Error ? error.message : String(error));
       setPending(false);
     }
   }
 
-  useEffect(() => {
-    if (menu.kind !== "archive" || !workspace || attempted.current) return;
-    attempted.current = true;
-    void run({ kind: "archive" });
-  }, [menu.kind, workspace]);
-
   const name = workspace ? (workspace.title ?? workspace.name) : "ワークスペースが見つかりません";
-  if (workspace && kind === "archive") {
-    if (warnings) {
-      const { colors, fontSize } = theme;
-      const text = { color: colors.foreground, fontSize: fontSize?.base ?? 14 };
-      return (
-        <Modal
-          open
-          title="ワークスペースをアーカイブ"
-          onOpenChange={(open) => {
-            if (!open && !pending) close();
-          }}
-        >
-          <Modal.Content contentContainerStyle={{ padding: 16, gap: 12 }}>
-            <Text style={text}>「{name}」をアーカイブしますか？</Text>
-            {warnings.map((warning) => (
-              <Text key={warning} style={{ ...text, color: colors.foregroundMuted }}>
-                {warning}
-              </Text>
-            ))}
-            {error && (
-              <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
-                {error}
-              </Text>
-            )}
-            <Pressable
-              accessibilityRole="button"
-              disabled={pending}
-              onPress={() => void run({ kind: "archive", force: true })}
-              style={({ pressed }) => ({
-                alignItems: "center",
-                padding: 12,
-                borderRadius: 8,
-                backgroundColor: colors.statusDanger,
-                opacity: pending || pressed ? 0.6 : 1,
-              })}
-            >
-              <Text style={{ ...text, fontWeight: "600", color: colors.accentForeground }}>
-                アーカイブ
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={pending}
-              onPress={close}
-              style={({ pressed }) => ({
-                alignItems: "center",
-                padding: 12,
-                borderRadius: 8,
-                backgroundColor: pressed ? colors.surface2 : colors.surface1,
-              })}
-            >
-              <Text style={text}>キャンセル</Text>
-            </Pressable>
-          </Modal.Content>
-        </Modal>
-      );
-    }
-    return null;
+  const target = workspaceTarget(name, hostLabel);
+  if (workspace && menu.kind === "archive") {
+    return (
+      <EditDialog
+        theme={theme}
+        title="ワークスペースをアーカイブ"
+        label="ワークスペース名"
+        initialName={name}
+        confirmation={{
+          message: `「${target}」をアーカイブしますか？`,
+          button: "アーカイブ",
+          warnings: menu.warnings,
+        }}
+        pending={pending}
+        error={error}
+        save={() => archive(reference, true)}
+        close={close}
+      />
+    );
   }
   if (workspace && kind === "rename") {
     return (
@@ -323,8 +299,8 @@ export function WorkspaceDialog({
       }}
     >
       <Modal.Content contentContainerStyle={{ padding: 16, gap: 4 }}>
-        <Text numberOfLines={2} style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>
-          {name}
+        <Text style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>
+          {target}
         </Text>
         {error && (
           <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
@@ -347,7 +323,7 @@ export function WorkspaceDialog({
                 () => run({ kind: "pin", pinned: !pinned }),
                 { icon: pinned ? "PinOff" : "Pin" },
               )}
-              {option("アーカイブ", () => show("archive"), { icon: "Archive" })}
+              {option("アーカイブ", () => archive(reference), { icon: "Archive" })}
             </>
           ))}
       </Modal.Content>

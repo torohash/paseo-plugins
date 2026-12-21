@@ -3,7 +3,13 @@ import {
   type PluginWorkspaceSnapshot,
   type WorkspaceIndicator,
 } from "@getpaseo/plugin";
-import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
+import type {
+  Group,
+  PluginHostSummary,
+  PluginPaseoApi,
+  ProjectRef,
+  WorkspaceRef,
+} from "@getpaseo/plugin/client";
 import { z } from "zod";
 
 export const layoutSettings = defineSettings({
@@ -56,16 +62,35 @@ export async function applyWorkspaceAction(
       return workspace.setPinned(action.pinned);
     case "archive": {
       const result = action.force ? await workspace.archive({ force: true }) : await workspace.archive();
+      if (result.warnings?.length) {
+        throw new ArchiveWarningsError(result.warnings.map((warning) => warning.message));
+      }
       if (result.error) throw new Error(result.error);
       if (!result.archivedAt) {
-        const warnings = result.warnings?.map((warning) => warning.message) ?? [];
-        if (warnings.length > 0) throw new ArchiveWarningsError(warnings);
         throw new Error("ワークスペースをアーカイブできませんでした");
       }
       return result;
     }
   }
 }
+
+export function workspaceHostLabel(hosts: readonly PluginHostSummary[], hostId: string) {
+  if (hosts.length < 2) return null;
+  const host = hosts.find((item) => item.serverId === hostId);
+  if (!host?.label) return hostId;
+  return hosts.some((item) => item !== host && item.label === host.label)
+    ? `${host.label} (${hostId})`
+    : host.label;
+}
+
+export function workspaceTarget(name: string, hostLabel: string | null) {
+  return hostLabel ? `${name}（${hostLabel}）` : name;
+}
+
+export const visibleProjects = {
+  where: (workspace: PluginWorkspaceSnapshot) => !workspace.archivingAt && !workspace.background,
+  groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
+};
 
 export function projectQuery(
   categoryId: string | null,
@@ -75,18 +100,50 @@ export function projectQuery(
   return {
     where(workspace: PluginWorkspaceSnapshot) {
       return (
-        !workspace.archivingAt && categoryId === workspaceCategory(workspace, categoryIds, moves)
+        visibleProjects.where(workspace) &&
+        categoryId === workspaceCategory(workspace, categoryIds, moves)
       );
     },
-    groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
+    groupBy: visibleProjects.groupBy,
     orderBy(a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) {
       return (
-        Number(!!b.pinnedAt) - Number(!!a.pinnedAt) ||
+        (b.pinnedAt ?? "").localeCompare(a.pinnedAt ?? "") ||
         (b.createdAt ?? "").localeCompare(a.createdAt ?? "") ||
         a.ref.key.localeCompare(b.ref.key)
       );
     },
   };
+}
+
+export interface ProjectGroup {
+  key: string;
+  ref: ProjectRef | null;
+  name: string;
+  items: readonly WorkspaceRef[];
+}
+
+export function sectionProjects(
+  projects: readonly Group<ProjectRef>[],
+  groups: readonly Group<WorkspaceRef>[],
+  occupied: ReadonlySet<string>,
+  categoryId: string | null,
+) {
+  const rows = new Map(groups.map((group) => [group.key, group.items]));
+  const result: ProjectGroup[] = [];
+  for (const { key: name, items } of projects) {
+    for (const ref of items) {
+      const workspaces = rows.get(ref.key);
+      // Empty projects have no category assignment. Show them once in 未分類.
+      if (!workspaces && (categoryId !== null || occupied.has(ref.key))) continue;
+      result.push({ key: ref.key, ref, name, items: workspaces ?? [] });
+    }
+  }
+  result.sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+  const unowned = rows.get("no-project");
+  if (unowned) {
+    result.push({ key: "no-project", ref: null, name: "プロジェクトなし", items: unowned });
+  }
+  return result;
 }
 
 export function collapseKey(categoryId: string | null, projectKey?: string) {

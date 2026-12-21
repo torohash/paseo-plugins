@@ -60,6 +60,27 @@ test("blocked archive surfaces the host warnings", async () => {
   );
 });
 
+test("Paseo 0.22.1 returns the warning alongside its archive error", async () => {
+  const message = "1 file has uncommitted changes that will be deleted.";
+  const ref = () => ({
+    archive: async () => ({
+      requestId: "archive-request",
+      workspaceId: reference.id,
+      archivedAt: null,
+      error: message,
+      warnings: [{
+        code: "worktree.uncommitted_changes",
+        params: { files: 1, additions: 1, deletions: 0 },
+        message,
+      }],
+    }),
+  });
+  await assert.rejects(
+    applyWorkspaceAction({ workspaces: { ref } }, reference, { kind: "archive" }),
+    { name: "ArchiveWarningsError", warnings: [message] },
+  );
+});
+
 test("archiving workspaces disappear even during a category move", () => {
   const moves = new Map([[reference.key, "a"]]);
   const item = { ref: reference, archivingAt: "2026-01-01T00:00:00Z" };

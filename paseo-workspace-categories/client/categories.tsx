@@ -1,28 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import {
+  useHosts,
+  useProjects,
   useSettings,
   useWorkspace,
   useWorkspaces,
   type Group,
   type PluginSidebarViewProps,
+  type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, useToast } from "@getpaseo/plugin/client/ui";
 import { categorySettings, type Category } from "../shared/categories";
 import { CategoryDialog, WorkspaceDialog, type Edit, type WorkspaceMenu } from "./dialogs";
 import {
+  ArchiveWarningsError,
   collapseKey,
   layoutSettings,
   projectBadge,
   projectQuery,
+  type ProjectGroup,
+  sectionProjects,
   relativeTime,
   sidebarMetrics,
   toggleCollapsed,
+  visibleProjects,
+  workspaceHostLabel,
+  workspaceTarget,
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { bindDropTarget, hitTestDropTarget, type DropTargetHit } from "./web";
+import { bindDropTarget, hasCoarsePointer, hitTestDropTarget, type DropTargetHit } from "./web";
 
 type Drag = { reference: WorkspaceRef; from: string | null; target?: string | null };
 
@@ -37,6 +46,10 @@ interface Tree extends ReturnType<typeof useSidebarState> {
   drag: Drag | null;
   setDrag: (drag: Drag | null) => void;
   showMenu: (menu: WorkspaceMenu) => void;
+  archive: (reference: WorkspaceRef, force?: boolean) => Promise<void>;
+  hostLabel: (hostId: string) => string | null;
+  projects: readonly Group<ProjectRef>[];
+  occupied: ReadonlySet<string>;
 }
 
 const centered = { alignItems: "center", justifyContent: "center" } as const;
@@ -143,7 +156,9 @@ function WorkspaceRow({
   const label = indicator !== "done" && workspace.indicatorLabel;
   const time = workspace.statusEnteredAt;
   const selected = tree.selected === reference.key;
-  const showArchive = hovered || metrics.touch;
+  const showArchive = hovered && !metrics.touch && !hasCoarsePointer();
+  const hostLabel = tree.hostLabel(reference.hostId);
+  const target = workspaceTarget(title, hostLabel);
   return (
     <View
       {...panResponder.panHandlers}
@@ -164,7 +179,7 @@ function WorkspaceRow({
           backgroundColor:
             selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
         })}
-        accessibilityLabel={label ? `${title}、${label}` : title}
+        accessibilityLabel={label ? `${target}、${label}` : target}
         accessibilityHint="ドラッグまたは長押しでカテゴリを移動"
         onPointerDown={() => {
           suppressPress.current = false;
@@ -188,20 +203,32 @@ function WorkspaceRow({
         </View>
         <View style={[horizontal, { flex: 1, minWidth: 0, gap: 8 }]}>
           {workspace.pinnedAt && <Icon name="Pin" size={14} color={colors.foregroundMuted} />}
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              color: colors.foreground,
-              fontSize: tree.view.theme.fontSize?.base ?? 14,
-              lineHeight: metrics.titleLine,
-              fontWeight: "400",
-              opacity: hovered ? 1 : 0.76,
-            }}
-          >
-            {title}
-          </Text>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                color: colors.foreground,
+                fontSize: tree.view.theme.fontSize?.base ?? 14,
+                lineHeight: metrics.titleLine,
+                fontWeight: "400",
+                opacity: hovered ? 1 : 0.76,
+              }}
+            >
+              {title}
+            </Text>
+            {hostLabel && (
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: colors.foregroundMuted,
+                  fontSize: tree.view.theme.fontSize?.sm ?? 12,
+                  lineHeight: metrics.textLine,
+                }}
+              >
+                {hostLabel}
+              </Text>
+            )}
+          </View>
           {time && !hovered && <Timestamp key={time} date={time} tree={tree} />}
         </View>
       </Pressable>
@@ -209,14 +236,14 @@ function WorkspaceRow({
         {showArchive && (
           <Action
             name="Archive"
-            label={`${title}をアーカイブ`}
+            label={`${target}をアーカイブ`}
             tree={tree}
-            onPress={() => tree.showMenu({ reference, kind: "archive" })}
+            onPress={() => tree.archive(reference)}
           />
         )}
         <Action
           name="EllipsisVertical"
-          label={`${title}の操作`}
+          label={`${target}の操作`}
           tree={tree}
           onPress={() => tree.showMenu({ reference, kind: "menu" })}
         />
@@ -230,7 +257,7 @@ function CollapsedBadge({
   tree,
   backdrop,
 }: {
-  group: Group<WorkspaceRef>;
+  group: ProjectGroup;
   tree: Tree;
   backdrop: string;
 }) {
@@ -251,21 +278,17 @@ function Project({
   categoryId,
   tree,
 }: {
-  group: Group<WorkspaceRef>;
+  group: ProjectGroup;
   categoryId: string | null;
   tree: Tree;
 }) {
-  const project = useWorkspace(group.items[0], (w) => ({
-    ref: w.project,
-    name: w.projectDisplayName,
-  }));
   const [hovered, setHovered] = useState(false);
-  if (!project) return null;
   const { colors, metrics } = tree;
   const key = collapseKey(categoryId, group.key);
   const expanded = !tree.collapsed.has(key);
-  const name = project.name ?? "プロジェクトなし";
-  const ref = project.ref;
+  const { name, ref } = group;
+  const showCreateRow = expanded && group.items.length === 0;
+  const createLabel = `${name}でワークスペースを作成`;
   const chevronInset = 12 + metrics.chevronMargin;
   return (
     <View style={{ paddingBottom: metrics.groupPadding }}>
@@ -329,19 +352,37 @@ function Project({
             </>
           )}
         </Pressable>
-        {ref && (hovered || metrics.touch) && (
+        {ref && !showCreateRow && (hovered || metrics.touch) && (
           <View style={{ position: "absolute", right: chevronInset + metrics.chevron + 2 }}>
             <Action
               name="Plus"
-              label={`${name}でワークスペースを作成`}
+              label={createLabel}
               tree={tree}
               onPress={() => tree.view.navigation.openProject(ref)}
             />
           </View>
         )}
       </View>
-      {expanded &&
-        group.items.map((ref) => (
+      {showCreateRow && ref && (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={createLabel}
+          onPress={() => tree.view.navigation.openProject(ref)}
+          style={({ pressed }) => ({
+            ...row,
+            minHeight: metrics.rowHeight,
+            backgroundColor: pressed ? colors.selected : undefined,
+          })}
+        >
+          <Icon name="Plus" size={metrics.icon} color={colors.foregroundMuted} />
+          <Text style={{ color: colors.foregroundMuted, fontSize: metrics.groupFont }}>
+            新規ワークスペース
+          </Text>
+        </Pressable>
+      )}
+      {group.items
+        .filter((ref) => expanded || ref.key === tree.selected)
+        .map((ref) => (
           <WorkspaceRow key={ref.key} reference={ref} categoryId={categoryId} tree={tree} />
         ))}
     </View>
@@ -405,7 +446,8 @@ function Section({
   const targeted = drag?.target === id;
   const key = collapseKey(id);
   const expanded = !tree.collapsed.has(key);
-  const projects = useWorkspaces(projectQuery(id, ids, tree.moves));
+  const groups = useWorkspaces(projectQuery(id, ids, tree.moves));
+  const projects = sectionProjects(tree.projects, groups, tree.occupied, id);
   const detail = {
     color: colors.foregroundMuted,
     fontSize: view.theme.fontSize?.sm ?? 12,
@@ -546,6 +588,10 @@ export function Categories(view: PluginSidebarViewProps) {
   const host = useSettings(categorySettings);
   const layout = useSettings(layoutSettings);
   const state = useSidebarState(view);
+  const hosts = useHosts();
+  const toast = useToast();
+  const projects = useProjects({ groupBy: (project) => project.displayName });
+  const occupied = useWorkspaces(visibleProjects);
   const [edit, setEdit] = useState<Edit | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [menu, setMenu] = useState<WorkspaceMenu | null>(null);
@@ -605,6 +651,21 @@ export function Categories(view: PluginSidebarViewProps) {
     drag,
     setDrag,
     showMenu: setMenu,
+    projects,
+    occupied: new Set(occupied.map((group) => group.key)),
+    hostLabel: (hostId) => workspaceHostLabel(hosts, hostId),
+    async archive(reference, force) {
+      setMenu(null);
+      try {
+        await state.perform(reference, { kind: "archive", force });
+      } catch (error) {
+        if (error instanceof ArchiveWarningsError) {
+          setMenu({ reference, kind: "archive", warnings: error.warnings });
+        } else {
+          toast.error(error instanceof Error ? error.message : String(error));
+        }
+      }
+    },
     uncategorizedName: host.values.uncategorizedName,
     saving: layout.saving,
     collapsed: new Set(layout.values.collapsed),
@@ -668,7 +729,10 @@ export function Categories(view: PluginSidebarViewProps) {
       )}
       {menu && (
         <WorkspaceDialog
+          key={menu.reference.key}
           menu={menu}
+          hostLabel={tree.hostLabel(menu.reference.hostId)}
+          archive={tree.archive}
           uncategorizedName={tree.uncategorizedName}
           categories={categories}
           theme={view.theme}

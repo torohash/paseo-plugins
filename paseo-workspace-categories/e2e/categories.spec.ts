@@ -1,4 +1,6 @@
-import { expect, type Locator } from "@playwright/test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { test } from "./paseo";
 
 async function center(locator: Locator) {
@@ -8,16 +10,11 @@ async function center(locator: Locator) {
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 }
 
-test("organize and archive a workspace in the categories sidebar", async ({ page, paseo }) => {
+async function openSidebar(page: Page, url: string) {
   const button = (name: string) => page.getByRole("button", { name, exact: true });
-  const row = button("Drag me");
   const dialog = page.getByRole("dialog");
-  const category = button("Review");
-  const categoryName = dialog.getByRole("textbox", { name: "カテゴリ名" });
-  const section = (name: string) => button(name).locator("../..");
-
   await test.step("Select Workspace Categories in Settings → Sidebar", async () => {
-    await page.goto(paseo.url);
+    await page.goto(url);
     await expect(dialog).toContainText("paseo-workspace-categories");
     await button("Allow").click();
     await button("Settings").click();
@@ -26,8 +23,20 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
     await page.getByRole("menuitem", { name: "Workspace Categories" }).click();
     await expect(button("View: Workspace Categories")).toBeVisible();
     await button("Back").click();
-    await expect(section("未分類").locator(row)).toBeVisible();
+    await expect(button("Drag me")).toBeVisible();
   });
+  return button;
+}
+
+test("organize and archive a workspace in the categories sidebar", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  const row = button("Drag me");
+  const dialog = page.getByRole("dialog");
+  const category = button("Review");
+  const categoryName = dialog.getByRole("textbox", { name: "カテゴリ名" });
+  const section = (name: string) => button(name).locator("../..");
+
+  await expect(section("未分類").locator(row)).toBeVisible();
 
   await test.step("Add a category", async () => {
     await button("カテゴリを追加").click();
@@ -82,4 +91,142 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
     await expect(section("Review")).toContainText("ワークスペースがありません");
     await expect.poll(() => paseo.workspace().archivedAt).toBeTruthy();
   });
+
+  await test.step("Create a workspace from the now empty project in Inbox", async () => {
+    const create = section("Inbox").getByRole("button", { name: "exampleでワークスペースを作成" });
+    await expect(create).toContainText("新規ワークスペース");
+    await create.click();
+    await expect(page).toHaveURL(/new/);
+  });
+});
+
+test.describe("touch sidebar", () => {
+  test.use({ hasTouch: true, colorScheme: "dark" });
+
+  test("long press moves a workspace into a category that can be renamed and deleted", async ({ page, paseo }) => {
+    const button = await openSidebar(page, paseo.url);
+    const dialog = page.getByRole("dialog");
+    const categoryName = dialog.getByRole("textbox", { name: "カテゴリ名" });
+    const row = button("Drag me");
+    await button("カテゴリを追加").tap();
+    await categoryName.fill("Changes");
+    await button("保存").tap();
+    await expect(button("Changes")).toBeVisible();
+
+    const session = await page.context().newCDPSession(page);
+    await session.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [await center(row)],
+    });
+    await expect(dialog).toContainText("移動先カテゴリ");
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await dialog.getByRole("button", { name: "Changes" }).tap();
+    await expect(button("Changes").locator("../..").locator(row)).toBeVisible();
+    await expect(row).toHaveAttribute("aria-selected", "false");
+
+    await button("Changesの名前を変更").tap();
+    await categoryName.fill("Renamed");
+    await button("保存").tap();
+    await expect(button("Renamed").locator("../..").locator(row)).toBeVisible();
+    await button("Renamedを削除").tap();
+    await button("削除").tap();
+    await expect(button("未分類").locator("../..").locator(row)).toBeVisible();
+  });
+
+  test("collapse keeps selection and menu archive confirms host warnings", async ({ page, paseo }) => {
+    const dirty = paseo.createWorktree("dirty");
+    writeFileSync(join(dirty.cwd, "untracked.txt"), "unsaved changes");
+    paseo.createWorktree("hidden", true);
+    const button = await openSidebar(page, paseo.url);
+    const dialog = page.getByRole("dialog");
+    const row = button("dirty");
+    await expect(row).toBeVisible();
+    await expect(button("hidden")).toHaveCount(0);
+    await row.hover();
+    await expect(button("dirtyをアーカイブ")).toHaveCount(0);
+
+    await button("Drag me").tap();
+    await expect(button("Drag me")).toHaveAttribute("aria-selected", "true");
+    await button("example").tap();
+    await expect(button("example")).toHaveAttribute("aria-expanded", "false");
+    await expect(button("Drag me")).toBeVisible();
+    await expect(row).toHaveCount(0);
+    await button("example").tap();
+
+    await button("dirtyの操作").tap();
+    await button("アーカイブ").tap();
+    await expect(dialog).toContainText("「dirty」をアーカイブしますか？");
+    await expect(dialog).toContainText("1 file has uncommitted changes that will be deleted.");
+    await button("キャンセル").tap();
+    await expect(dialog).toBeHidden();
+    expect(paseo.workspace(dirty.workspaceId).archivedAt).toBeNull();
+
+    await button("dirtyの操作").tap();
+    await button("アーカイブ").tap();
+    await expect(button("キャンセル")).toBeVisible();
+    await button("アーカイブ").tap();
+    await expect(dialog).toBeHidden();
+    await expect(row).toHaveCount(0);
+    await expect.poll(() => paseo.workspace(dirty.workspaceId).archivedAt).toBeTruthy();
+  });
+});
+
+test("an ordinary archive error leaves the menu available for retry", async ({ page, paseo }) => {
+  const message = "Could not archive the workspace";
+  let rejected = false;
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((data) => {
+      if (!rejected && typeof data === "string" && data.includes("archive_workspace_request")) {
+        const { requestId, workspaceId } = JSON.parse(data).message;
+        rejected = true;
+        socket.send(JSON.stringify({
+          type: "session",
+          message: {
+            type: "archive_workspace_response",
+            payload: { requestId, workspaceId, archivedAt: null, error: message },
+          },
+        }));
+      } else {
+        server.send(data);
+      }
+    });
+  });
+  const button = await openSidebar(page, paseo.url);
+  await button("Drag meの操作").click();
+  await button("アーカイブ").click();
+  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog")).toBeHidden();
+  expect(paseo.workspace().archivedAt).toBeNull();
+
+  await button("Drag meの操作").click();
+  await button("アーカイブ").click();
+  await expect(button("Drag me")).toHaveCount(0);
+  await expect.poll(() => paseo.workspace().archivedAt).toBeTruthy();
+});
+
+test("selection preserves the host's attention indicator", async ({ page, paseo }) => {
+  const { workspaceId } = paseo.createWorktree("watch");
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    server.onMessage((data) => {
+      if (typeof data !== "string" || !data.includes("workspaceKind")) {
+        socket.send(data);
+        return;
+      }
+      // Keep reporting attention while the workspace is open, as with an active subagent.
+      const response = JSON.parse(data, (_, value) =>
+        value?.workspaceKind && value.id === workspaceId ? { ...value, status: "attention" } : value,
+      );
+      socket.send(JSON.stringify(response));
+    });
+  });
+  const button = await openSidebar(page, paseo.url);
+  const row = page.getByRole("button", { name: /^watch、/ });
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect(row).toHaveAttribute("aria-selected", "true");
+  await button("example").click();
+  await expect(button("example")).toHaveAttribute("aria-expanded", "false");
+  await expect(row).toBeVisible();
 });

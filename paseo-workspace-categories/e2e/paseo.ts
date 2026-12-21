@@ -16,7 +16,8 @@ interface Workspace {
 
 interface Paseo {
   url: string;
-  workspace(): Workspace;
+  workspace(id?: string): Workspace;
+  createWorktree(branch: string, background?: boolean): { workspaceId: string; cwd: string };
   settings(): { categories: { id: string; name: string }[]; uncategorizedName: string };
 }
 
@@ -62,10 +63,16 @@ export const test = base.extend<{ paseo: Paseo }>({
 
       await use({
         url: `http://${daemon.listen}/`,
-        workspace() {
+        createWorktree(branch, background = false) {
+          return cli(
+            "workspace", "create", "--isolation", "worktree", "--path", repo,
+            "--title", branch, "--new-branch", branch, ...(background ? ["--background"] : []),
+          );
+        },
+        workspace(id = workspaceId) {
           const workspaces: Workspace[] = read("projects", "workspaces.v2.json");
-          const workspace = workspaces.find((item) => item.workspaceId === workspaceId);
-          if (!workspace) throw new Error(`Workspace ${workspaceId} missing from ${home}`);
+          const workspace = workspaces.find((item) => item.workspaceId === id);
+          if (!workspace) throw new Error(`Workspace ${id} missing from ${home}`);
           return workspace;
         },
         settings: () => read("plugin-settings", pluginId, "categories.json").values,
