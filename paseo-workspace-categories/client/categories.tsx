@@ -1,14 +1,19 @@
 import {
   DndContext,
   TouchSensor,
-  useDraggable,
+  useDndContext,
   useDroppable,
   useSensor,
   useSensors,
   type DragEndEvent,
-  type UniqueIdentifier,
 } from "@dnd-kit/core";
-import { useEffect, useRef, useState, type Ref } from "react";
+import {
+  arrayMove,
+  SortableContext,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { memo, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   useHosts,
@@ -36,12 +41,16 @@ import {
   categoryIndex,
   type CategoryIndex,
   collapseKey,
+  displayIndicator,
   layoutSettings,
+  type Layout,
+  orderedRows,
   projectBadge,
   projectQuery,
   type ProjectGroup,
   sectionProjects,
   relativeTime,
+  saveOrder,
   sidebarMetrics,
   toggleCollapsed,
   workspaceHostLabel,
@@ -49,28 +58,115 @@ import {
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { hasCoarsePointer, headerCollision, RowMouseSensor } from "./web";
+import { hasCoarsePointer, rowCollision, RowMouseSensor, type DropTarget } from "./web";
 
 type ProjectMenu = { kind: "project"; reference: ProjectRef; name: string };
 
-function useRowDrag(reference: ProjectRef | WorkspaceRef | null, categoryId: string | null) {
-  const { setNodeRef, setActivatorNodeRef, listeners, isDragging } = useDraggable({
-    // Overrides can put the same project header in multiple sections.
-    id: JSON.stringify([categoryId, reference?.kind, reference?.key]),
-    data: { reference },
-    disabled: !reference,
+type Drag = {
+  handle: { ref: Ref<View> };
+  isDragging: boolean;
+};
+
+interface RowData {
+  reference: ProjectRef | WorkspaceRef | null;
+  categoryId: string | null;
+  scope: string;
+  keys: string[];
+  gap: number;
+}
+
+function SortableRow({
+  id,
+  data,
+  colors,
+  children,
+}: {
+  id: string;
+  data: RowData;
+  colors: Tree["colors"];
+  children: (drag: Drag) => ReactNode;
+}) {
+  const { reference } = data;
+  const drag = useSortable({
+    id,
+    data,
+    disabled: reference ? undefined : true,
   });
-  return {
-    ref: setNodeRef as unknown as Ref<View>,
-    handle: { ref: setActivatorNodeRef as unknown as Ref<View>, ...listeners },
-    isDragging,
-  };
+  const { isDragging, transform, transition } = drag;
+  const project = reference?.kind !== "workspace";
+  const containsDrag =
+    project && drag.active?.data.current?.scope === `workspaces:${reference?.key ?? "no-project"}`;
+  // Only the inner view moves. The outer slot remains under the pointer even
+  // as neighbouring rows slide aside, including the gap below each row.
+  const style = {
+    // Scaling a tall project around its centre would pull the header away from the pointer.
+    transformOrigin: project ? "center top" : undefined,
+    transform: transform
+      ? [{ translateY: transform.y }, { scale: isDragging ? 1.02 : 1 }]
+      : undefined,
+    transition,
+    opacity: isDragging ? 0.9 : 1,
+    backgroundColor: isDragging ? colors.sidebar : undefined,
+    borderRadius: 8,
+    boxShadow: isDragging ? `0 3px 8px ${colors.border}, 0 0 0 1px ${colors.border}` : undefined,
+    zIndex: isDragging ? 1000 : 1,
+    pointerEvents: drag.activeIndex >= 0 ? "none" : "auto",
+  } as const;
+  return (
+    <View
+      ref={drag.setDroppableNodeRef as unknown as Ref<View>}
+      style={{ zIndex: containsDrag ? 1000 : style.zIndex }}
+    >
+      <View ref={drag.setDraggableNodeRef as unknown as Ref<View>} style={style}>
+        {children({
+          handle: { ref: drag.setActivatorNodeRef as unknown as Ref<View>, ...drag.listeners },
+          isDragging,
+        })}
+      </View>
+    </View>
+  );
+}
+
+function SortableRows<T extends ProjectGroup | WorkspaceRef>({
+  items,
+  categoryId,
+  projectKey,
+  tree,
+  children,
+}: {
+  items: readonly T[];
+  categoryId: string | null;
+  projectKey?: string;
+  tree: Tree;
+  children: (item: T, drag: Drag) => ReactNode;
+}) {
+  const scope = projectKey ? `workspaces:${projectKey}` : `projects:${categoryId ?? ""}`;
+  const gap = projectKey ? tree.metrics.itemGap : tree.metrics.groupPadding;
+  const rows = orderedRows(items, tree.order[scope]);
+  const keys = rows.map((item) => item.key);
+  // The same project can appear in several categories due to overrides.
+  const ids = keys.map((key) => JSON.stringify([scope, key]));
+  return (
+    <SortableContext items={ids} strategy={verticalListSortingStrategy} disabled={tree.saving}>
+      {rows.map((item, i) => (
+        <SortableRow
+          key={item.key}
+          id={ids[i]}
+          data={{ reference: "ref" in item ? item.ref : item, categoryId, scope, keys, gap }}
+          colors={tree.colors}
+        >
+          {(drag) => children(item, drag)}
+        </SortableRow>
+      ))}
+    </SortableContext>
+  );
 }
 
 interface Tree extends ReturnType<typeof useSidebarState> {
   view: PluginSidebarViewProps;
   colors: ReturnType<typeof sidebarColors>;
   metrics: ReturnType<typeof sidebarMetrics>;
+  order: Layout["order"];
   collapsed: Set<string>;
   toggle: (key: string) => Promise<boolean>;
   saving: boolean;
@@ -121,22 +217,21 @@ function Timestamp({ date, tree }: { date: string; tree: Tree }) {
 
 function WorkspaceRow({
   reference,
-  categoryId,
+  drag,
   tree,
 }: {
   reference: WorkspaceRef;
-  categoryId: string | null;
+  drag: Drag;
   tree: Tree;
 }) {
   const workspace = useWorkspace(reference);
   const [hovered, setHovered] = useState(false);
-  const drag = useRowDrag(reference, categoryId);
   const web = tree.view.layout.platform === "web";
-  const touch = tree.metrics.touch || hasCoarsePointer();
+  const touch = tree.metrics.touch || (web && hasCoarsePointer());
   if (!workspace) return null;
   const { colors, metrics } = tree;
   const title = workspace.title ?? workspace.name;
-  const indicator = workspace.indicator;
+  const indicator = displayIndicator(workspace, tree.reviewed);
   const label = indicator !== "done" && workspace.indicatorLabel;
   const time = workspace.statusEnteredAt;
   const selected = tree.selected === reference.key;
@@ -145,13 +240,13 @@ function WorkspaceRow({
   const target = workspaceTarget(title, hostLabel);
   const rowStyle = (pressed: boolean) => ({
     ...row,
-    opacity: drag.isDragging ? 0.5 : 1,
     minHeight: metrics.rowHeight,
     paddingVertical: metrics.rowPadding,
     paddingTop: metrics.rowPadding,
     paddingBottom: metrics.rowPadding,
     paddingRight: metrics.actionSize * (showArchive ? 2 : 1) + 8,
-    backgroundColor: selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
+    backgroundColor:
+      drag.isDragging || selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
   });
   const content = (
     <>
@@ -192,7 +287,6 @@ function WorkspaceRow({
   );
   return (
     <View
-      ref={drag.ref}
       onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
       onPointerLeave={() => setHovered(false)}
       style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
@@ -205,7 +299,7 @@ function WorkspaceRow({
           hitSlop={{ top: 1, bottom: 1 }}
           style={({ pressed }) => rowStyle(pressed)}
           accessibilityLabel={label ? `${target}、${label}` : target}
-          accessibilityHint={web ? "ドラッグでカテゴリを移動" : "長押しでカテゴリを移動"}
+          accessibilityHint={web ? "ドラッグで並べ替え・カテゴリ移動" : "長押しでカテゴリを移動"}
           onPress={() => tree.open(workspace)}
           onLongPress={web ? undefined : () => tree.showMenu({ reference, kind: "move" })}
         >
@@ -245,7 +339,7 @@ function CollapsedBadge({
   const keys = new Set(group.items.map((ref) => ref.key));
   const statuses = useWorkspaces({
     where: (w) => keys.has(w.ref.key),
-    groupBy: (w) => w.indicator,
+    groupBy: (w) => displayIndicator(w, tree.reviewed),
   });
   const indicator = projectBadge(statuses.map((status) => status.key));
   return (
@@ -255,10 +349,12 @@ function CollapsedBadge({
 
 function Project({
   group,
+  drag,
   categoryId,
   tree,
 }: {
   group: ProjectGroup;
+  drag: Drag;
   categoryId: string | null;
   tree: Tree;
 }) {
@@ -267,7 +363,6 @@ function Project({
   const key = collapseKey(categoryId, group.key);
   const expanded = !tree.collapsed.has(key);
   const { name, ref } = group;
-  const drag = useRowDrag(ref, categoryId);
   const web = tree.view.layout.platform === "web";
   const showCreateRow = expanded && group.items.length === 0;
   const createLabel = `${name}でワークスペースを作成`;
@@ -275,7 +370,6 @@ function Project({
   return (
     <View style={{ paddingBottom: metrics.groupPadding }}>
       <View
-        ref={drag.ref}
         onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
         onPointerLeave={() => setHovered(false)}
         style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
@@ -293,9 +387,9 @@ function Project({
             disabled={tree.saving}
             style={({ pressed }) => ({
               ...row,
-              opacity: drag.isDragging ? 0.5 : 1,
               minHeight: metrics.groupHeight,
-              backgroundColor: pressed ? colors.selected : hovered ? colors.hover : undefined,
+              backgroundColor:
+                drag.isDragging || pressed ? colors.selected : hovered ? colors.hover : undefined,
             })}
           >
             {({ pressed }) => (
@@ -369,11 +463,14 @@ function Project({
           </Text>
         </Pressable>
       )}
-      {group.items
-        .filter((ref) => expanded || ref.key === tree.selected)
-        .map((ref) => (
-          <WorkspaceRow key={ref.key} reference={ref} categoryId={categoryId} tree={tree} />
-        ))}
+      <SortableRows
+        items={group.items.filter((ref) => expanded || ref.key === tree.selected)}
+        categoryId={categoryId}
+        projectKey={group.key}
+        tree={tree}
+      >
+        {(ref, drag) => <WorkspaceRow reference={ref} drag={drag} tree={tree} />}
+      </SortableRows>
     </View>
   );
 }
@@ -429,18 +526,19 @@ function Section({
   const [hovered, setHovered] = useState(false);
   const id = category?.id ?? null;
   const name = category?.name ?? tree.uncategorizedName;
-  const { setNodeRef, isOver: targeted } = useDroppable({ id: id ?? "" });
+  const { setNodeRef } = useDroppable({ id: id ?? "", data: { categoryId: id } });
+  const { active, collisions } = useDndContext();
+  const target: DropTarget | undefined = collisions?.[0]?.data?.target;
+  const targeted = target?.kind === "category" && target.id === id;
   const key = collapseKey(id);
   const expanded = !tree.collapsed.has(key);
-  const groups = useWorkspaces(projectQuery(id, tree.index, tree.moves));
-  const projects = sectionProjects(tree.projects, groups, tree.index, id);
   const detail = {
     color: colors.foregroundMuted,
     fontSize: view.theme.fontSize?.sm ?? 12,
     lineHeight: metrics.textLine,
   };
   return (
-    <View>
+    <View style={{ zIndex: active?.data.current?.categoryId === id ? 1 : 0 }}>
       <View
         ref={setNodeRef as unknown as Ref<View>}
         style={[
@@ -450,6 +548,10 @@ function Section({
             paddingRight: metrics.touch ? 0 : 10,
             borderTopWidth: metrics.touch ? 0 : 1,
             borderTopColor: targeted ? colors.accent : colors.border,
+            outlineWidth: targeted ? 2 : 0,
+            outlineStyle: "solid",
+            outlineOffset: -2,
+            outlineColor: colors.accent,
             backgroundColor: targeted ? colors.selected : undefined,
             marginBottom: expanded ? 0 : metrics.foldedTail,
           },
@@ -513,21 +615,43 @@ function Section({
           />
         )}
       </View>
-      {expanded && (
-        <View style={{ paddingTop: metrics.groupLead }}>
-          {projects.length === 0 && (
-            <Text style={[detail, { padding: 8, marginBottom: metrics.groupPadding }]}>
-              ワークスペースがありません
-            </Text>
-          )}
-          {projects.map((group) => (
-            <Project key={group.key} tree={tree} categoryId={id} group={group} />
-          ))}
-        </View>
-      )}
+      {expanded && <SectionProjects tree={tree} id={id} />}
     </View>
   );
 }
+
+// Header hit-testing updates on every pointer move. Keep list and slot identities
+// stable while dnd-kit animates the change of position.
+const SectionProjects = memo(function SectionProjects({
+  tree,
+  id,
+}: {
+  tree: Tree;
+  id: string | null;
+}) {
+  const groups = useWorkspaces(projectQuery(id, tree.index, tree.moves));
+  const projects = sectionProjects(tree.projects, groups, tree.index, id);
+  return (
+    <View style={{ paddingTop: tree.metrics.groupLead }}>
+      {projects.length === 0 && (
+        <Text
+          style={{
+            color: tree.colors.foregroundMuted,
+            fontSize: tree.view.theme.fontSize?.sm ?? 12,
+            lineHeight: tree.metrics.textLine,
+            padding: 8,
+            marginBottom: tree.metrics.groupPadding,
+          }}
+        >
+          ワークスペースがありません
+        </Text>
+      )}
+      <SortableRows items={projects} categoryId={id} tree={tree}>
+        {(group, drag) => <Project tree={tree} categoryId={id} group={group} drag={drag} />}
+      </SortableRows>
+    </View>
+  );
+});
 
 function Loading({ color }: { color: string }) {
   const bar = { backgroundColor: color, borderRadius: 2, height: 12 };
@@ -559,11 +683,12 @@ function Loading({ color }: { color: string }) {
 export function Categories(view: PluginSidebarViewProps) {
   const host = useSettings(categorySettings);
   const layout = useSettings(layoutSettings);
+  const [pendingOrder, setPendingOrder] = useState<Layout["order"]>();
   const state = useSidebarState(view);
   const hosts = useHosts();
   const toast = useToast();
   const projects = useProjects({ groupBy: (project) => project.displayName });
-  const releaseTarget = useRef<UniqueIdentifier | undefined>(undefined);
+  const releaseTarget = useRef<DropTarget | undefined>(undefined);
   const sensors = useSensors(
     useSensor(RowMouseSensor, { activationConstraint: { distance: 6 }, releaseTarget }),
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
@@ -615,17 +740,28 @@ export function Categories(view: PluginSidebarViewProps) {
   if (host.status !== "ready")
     return failure("カテゴリを読み込めませんでした", host.error, host.reload);
   if (layout.status !== "ready")
-    return failure("折りたたみ状態を読み込めませんでした", layout.error, layout.reload);
+    return failure("表示設定を読み込めませんでした", layout.error, layout.reload);
   const { categories } = host.values;
   const index = categoryIndex(host.values);
   const moveProject = (ref: ProjectRef, id: string | null) =>
     host.save(assignProject(host.values, ref.key, id), host.revision);
 
-  async function drop({ active, activatorEvent, over }: DragEndEvent) {
-    const reference: ProjectRef | WorkspaceRef | undefined = active.data.current?.reference;
-    const target = activatorEvent.type === "mousedown" ? releaseTarget.current : over?.id;
-    if (!reference || typeof target !== "string") return;
-    const id = target === "" ? null : target;
+  const drop = async ({ active, activatorEvent, collisions }: DragEndEvent) => {
+    const source = active.data.current;
+    const reference: ProjectRef | WorkspaceRef | undefined = source?.reference;
+    const target: DropTarget | undefined =
+      activatorEvent.type === "mousedown" ? releaseTarget.current : collisions?.[0]?.data?.target;
+    if (!source || !reference || !target) return;
+    if (target.kind === "row") {
+      if (active.id === target.id) return;
+      const keys = arrayMove<string>(source.keys, source.sortable.index, target.index);
+      const next = saveOrder(layout.values, source.scope, keys);
+      setPendingOrder(next.order);
+      const saved = await layout.save(next, layout.revision);
+      setPendingOrder(undefined);
+      return saved;
+    }
+    const { id } = target;
     // Settings failures appear inline with a reload action for revision conflicts.
     if (reference.kind === "project") return moveProject(reference, id);
     try {
@@ -633,7 +769,7 @@ export function Categories(view: PluginSidebarViewProps) {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     }
-  }
+  };
 
   const tree: Tree = {
     ...state,
@@ -658,10 +794,11 @@ export function Categories(view: PluginSidebarViewProps) {
     },
     uncategorizedName: host.values.uncategorizedName,
     saving: layout.saving,
+    order: pendingOrder ?? layout.values.order,
     collapsed: new Set(layout.values.collapsed),
     toggle(key) {
       const collapsed = toggleCollapsed(layout.values.collapsed, key);
-      return layout.save({ collapsed }, layout.revision);
+      return layout.save({ ...layout.values, collapsed }, layout.revision);
     },
   };
   const list = (
@@ -695,7 +832,7 @@ export function Categories(view: PluginSidebarViewProps) {
         !menu &&
         failure("カテゴリを保存できませんでした", host.saveError, host.reload)}
       {layout.saveError &&
-        failure("折りたたみ状態を保存できませんでした", layout.saveError, layout.reload)}
+        failure("表示設定を保存できませんでした", layout.saveError, layout.reload)}
       {categories.length === 0 && (
         <Text style={[detail, { padding: 8 }]}>
           ＋ でカテゴリを追加し、プロジェクトやワークスペースを分類できます。
@@ -751,7 +888,7 @@ export function Categories(view: PluginSidebarViewProps) {
   return view.layout.platform === "web" ? (
     <DndContext
       sensors={sensors}
-      collisionDetection={headerCollision}
+      collisionDetection={rowCollision}
       autoScroll={dragAutoScroll}
       onDragEnd={drop}
     >

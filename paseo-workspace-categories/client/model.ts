@@ -1,5 +1,6 @@
 import {
   defineSettings,
+  type PluginAgentSnapshot,
   type PluginWorkspaceSnapshot,
   type WorkspaceIndicator,
 } from "@getpaseo/plugin";
@@ -17,8 +18,32 @@ export const layoutSettings = defineSettings({
   id: "layout",
   scope: "device",
   version: 1,
-  schema: z.object({ collapsed: z.array(z.string()).default([]) }),
+  schema: z.object({
+    collapsed: z.array(z.string()).default([]),
+    order: z.record(z.string(), z.array(z.string())).default({}),
+  }),
 });
+
+export type Layout = z.infer<typeof layoutSettings.schema>;
+
+// Keep new entries in their default slots (e.g. a new pin goes to the top).
+// A workspace belongs to just one project, even if overrides split its rows
+// across categories. Moving the whole project therefore keeps its row order.
+export function orderedRows<T extends { key: string }>(rows: readonly T[], order?: string[]) {
+  if (!order?.length) return rows;
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  const saved = new Set(order);
+  const present = [...saved].flatMap((key) => byKey.get(key) ?? []);
+  let index = 0;
+  return rows.map((row) => (saved.has(row.key) ? present[index++] : row));
+}
+
+export function saveOrder(layout: Layout, scope: string, keys: string[]): Layout {
+  // Preserve keys hidden by workspace overrides or a disconnected host.
+  const visible = new Set(keys);
+  const hidden = layout.order[scope]?.filter((key) => !visible.has(key)) ?? [];
+  return { ...layout, order: { ...layout.order, [scope]: [...keys, ...hidden] } };
+}
 
 export type Moves = ReadonlyMap<string, string | null>;
 
@@ -198,6 +223,72 @@ export interface Opening {
 
 export function selectedWorkspace(active: string | undefined, opening?: Opening) {
   return opening && active === opening.from ? opening.target : active;
+}
+
+export function canReview(workspace: PluginWorkspaceSnapshot) {
+  return workspace.indicator === "attention" || workspace.indicator === "failed";
+}
+
+export function workspaceEvent(workspace: PluginWorkspaceSnapshot) {
+  return JSON.stringify([
+    workspace.ref.key,
+    workspace.indicator,
+    workspace.statusEnteredAt,
+    workspace.lastPromptAt,
+  ]);
+}
+
+// Query results contain stable refs. Group by the event so another completion
+// is observable even when the workspace's aggregate status has not changed.
+export const agentAttention = {
+  where: (agent: PluginAgentSnapshot) =>
+    !agent.background && agent.requiresAttention && agent.attentionReason !== "permission",
+  groupBy: (agent: PluginAgentSnapshot) => ({
+    key: JSON.stringify([agent.ref.key, agent.attentionReason, agent.lastActivityAt]),
+    title: agent.workspace.key,
+  }),
+};
+
+interface Review {
+  event: string;
+  agents: Set<string>;
+}
+
+export type Reviews = ReadonlyMap<string, Review>;
+
+export function reviewAttention(
+  previous: Reviews,
+  workspaces: readonly Group<WorkspaceRef>[],
+  agents: readonly { key: string; title: string | null }[],
+  opened?: string,
+): Reviews {
+  const next = new Map<string, Review>();
+  for (const {
+    key: event,
+    items: [workspace],
+  } of workspaces) {
+    if (workspace.key === opened || previous.get(workspace.key)?.event === event) {
+      next.set(workspace.key, { event, agents: new Set() });
+    }
+  }
+  // A cleared agent must not light up an old event. A newly requesting agent
+  // invalidates the review, even if the workspace is still selected.
+  for (const { key, title: workspace } of agents) {
+    if (!workspace) continue;
+    if (workspace === opened || previous.get(workspace)?.agents.has(key)) {
+      next.get(workspace)?.agents.add(key);
+    } else {
+      next.delete(workspace);
+    }
+  }
+  return next;
+}
+
+export function displayIndicator(workspace: PluginWorkspaceSnapshot, reviewed: Reviews) {
+  return canReview(workspace) &&
+    reviewed.get(workspace.ref.key)?.event === workspaceEvent(workspace)
+    ? "done"
+    : workspace.indicator;
 }
 
 const priority: WorkspaceIndicator[] = ["needs_input", "failed", "running", "waiting", "attention"];

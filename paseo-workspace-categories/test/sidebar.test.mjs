@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  agentAttention,
+  canReview,
+  displayIndicator,
   projectBadge,
   categoryIndex,
   projectQuery,
   relativeTime,
+  reviewAttention,
   sectionProjects,
   selectedWorkspace,
   sidebarMetrics,
   workspaceCategory,
+  workspaceEvent,
   workspaceHostLabel,
   workspaceTarget,
 } from "../client/model.ts";
@@ -24,6 +29,79 @@ const categories = [
   { id: "b", name: "確認" },
 ];
 const index = categoryIndex({ categories, projectCategories: {} });
+
+const agent = {
+  ref: { key: "first:agent" },
+  workspace: workspace.ref,
+  requiresAttention: true,
+  attentionReason: "finished",
+  lastActivityAt: workspace.statusEnteredAt,
+};
+
+function review(previous, item, agents, opened) {
+  const events = canReview(item) ? [{ key: workspaceEvent(item), items: [item.ref] }] : [];
+  const live = agents.filter(agentAttention.where).map(agentAttention.groupBy);
+  return reviewAttention(previous, events, live, opened);
+}
+
+for (const indicator of ["attention", "failed", "running", "waiting", "needs_input", "done"]) {
+  test(`opening a workspace acknowledges only completions and failures (${indicator})`, () => {
+    const item = { ...workspace, indicator };
+    const read = review(new Map(), item, [], item.ref.key);
+    const expected = indicator === "attention" || indicator === "failed" ? "done" : indicator;
+    assert.equal(displayIndicator(item, read), expected);
+  });
+}
+
+const reviewed = review(new Map(), workspace, [agent], workspace.ref.key);
+for (const [description, change] of [
+  ["a later turn", { lastPromptAt: "2026-01-01T12:01:00Z" }],
+  ["a new completion", { statusEnteredAt: "2026-01-01T12:02:00Z" }],
+  ["a failure", { indicator: "failed" }],
+  ["the same workspace ID on another host", { ref: { key: "second:w" } }],
+]) {
+  test(`a previous review never suppresses ${description}`, () => {
+    const item = { ...workspace, ...change };
+    assert.equal(displayIndicator(item, reviewed), item.indicator);
+  });
+}
+
+const child = { ...agent, ref: { key: "first:child" }, parentAgent: agent.ref };
+for (const [description, agents, expected] of [
+  ["the same notification is replayed", [agent], "done"],
+  ["the host clears the agent", [], "done"],
+  ["a background helper finishes", [agent, { ...child, background: true }], "done"],
+  ["a child has no unread notification", [agent, { ...child, requiresAttention: false }], "done"],
+  [
+    "another workspace receives attention",
+    [agent, { ...child, workspace: { key: "second:w" } }],
+    "done",
+  ],
+  ["a subagent finishes", [agent, child], "attention"],
+  ["the same agent fails", [{ ...agent, attentionReason: "error" }], "attention"],
+  [
+    "the same agent finishes again",
+    [{ ...agent, lastActivityAt: "2026-01-01T12:03:00Z" }],
+    "attention",
+  ],
+]) {
+  test(`unchanged workspace timestamps when ${description}`, () => {
+    const next = review(reviewed, workspace, agents);
+    assert.equal(displayIndicator(workspace, next), expected);
+  });
+}
+
+test("a clear followed by the same event with no timestamps lights up again", () => {
+  const item = { ...workspace, statusEnteredAt: null, lastPromptAt: null };
+  const read = review(new Map(), item, [], item.ref.key);
+  const cleared = review(read, { ...item, indicator: "done" }, []);
+  assert.equal(displayIndicator(item, review(cleared, item, [])), "attention");
+});
+
+test("a returning agent is unread even when its timestamps are reused", () => {
+  const cleared = review(reviewed, workspace, []);
+  assert.equal(displayIndicator(workspace, review(cleared, workspace, [agent])), "attention");
+});
 
 for (const [description, moves, expected] of [
   ["before the host publishes a move", new Map([["first:w", "b"]]), "b"],
