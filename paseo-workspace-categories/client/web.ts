@@ -1,6 +1,5 @@
-import type { Platform, PointerEvent, View } from "react-native";
+import type { Platform, View } from "react-native";
 
-// React Native Web does not forward HTML drag events as View props.
 interface DragEvent {
   preventDefault(): void;
   relatedTarget: unknown;
@@ -11,27 +10,43 @@ interface DragEvent {
   };
 }
 
-export function prepareDrag(
+type DragNode = View & {
+  draggable: boolean;
+  addEventListener(type: string, listener: (event: DragEvent) => void): void;
+  removeEventListener(type: string, listener: (event: DragEvent) => void): void;
+  contains(target: unknown): boolean;
+  ondragenter: ((event: DragEvent) => void) | null;
+  ondragover: ((event: DragEvent) => void) | null;
+  ondragleave: ((event: DragEvent) => void) | null;
+  ondrop: ((event: DragEvent) => void) | null;
+};
+
+/**
+ * Makes a row a native HTML5 drag source on web/Electron. `draggable` must be set
+ * before the pointer goes down; setting it inside pointerdown is too late for
+ * Chromium to begin a drag. Touch devices keep the long-press move dialog.
+ */
+export function bindDragSource(
   platform: typeof Platform.OS,
-  event: PointerEvent,
+  node: View | null,
   start: () => void,
   end: () => void,
-) {
-  if (platform !== "web") return;
-  const row = event.currentTarget as unknown as {
-    draggable: boolean;
-    ondragstart: (event: DragEvent) => void;
-    ondragend: () => void;
-  };
-  const { button, pointerType } = event.nativeEvent;
-  row.draggable = button === 0 && pointerType !== "touch";
-  if (!row.draggable) return;
-  row.ondragstart = (event) => {
+): () => void {
+  if (platform !== "web" || !node) return () => {};
+  const row = node as unknown as DragNode;
+  const onDragStart = (event: DragEvent) => {
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("application/x-paseo-workspace", "move");
     start();
   };
-  row.ondragend = end;
+  row.draggable = true;
+  row.addEventListener("dragstart", onDragStart);
+  row.addEventListener("dragend", end);
+  return () => {
+    row.removeEventListener("dragstart", onDragStart);
+    row.removeEventListener("dragend", end);
+    row.draggable = false;
+  };
 }
 
 export function bindDropTarget(
@@ -42,13 +57,7 @@ export function bindDropTarget(
   drop: () => void,
 ) {
   if (platform !== "web" || !node) return;
-  const header = node as unknown as {
-    contains(target: unknown): boolean;
-    ondragenter: ((event: DragEvent) => void) | null;
-    ondragover: ((event: DragEvent) => void) | null;
-    ondragleave: ((event: DragEvent) => void) | null;
-    ondrop: ((event: DragEvent) => void) | null;
-  };
+  const header = node as unknown as DragNode;
   header.ondragenter = header.ondragover = enabled
     ? (event) => {
         event.preventDefault();

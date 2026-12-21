@@ -23,7 +23,7 @@ import {
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { bindDropTarget, prepareDrag } from "./web";
+import { bindDragSource, bindDropTarget } from "./web";
 
 type Drag = { reference: WorkspaceRef; from: string | null; target?: string | null };
 
@@ -85,8 +85,25 @@ function WorkspaceRow({
   tree: Tree;
 }) {
   const suppressPress = useRef(false);
+  const rowRef = useRef<View>(null);
+  const treeRef = useRef(tree);
+  treeRef.current = tree;
   const workspace = useWorkspace(reference);
   const [hovered, setHovered] = useState(false);
+  useEffect(() => {
+    return bindDragSource(
+      tree.view.layout.platform,
+      rowRef.current,
+      () => {
+        suppressPress.current = true;
+        treeRef.current.setDrag({ reference, from: categoryId });
+      },
+      () => {
+        suppressPress.current = true;
+        treeRef.current.setDrag(null);
+      },
+    );
+  }, [tree.view.layout.platform, reference, categoryId]);
   if (!workspace) return null;
   const { colors, metrics } = tree;
   const title = workspace.title ?? workspace.name;
@@ -102,6 +119,7 @@ function WorkspaceRow({
       style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
     >
       <Pressable
+        ref={rowRef}
         aria-selected={selected}
         accessibilityRole="button"
         accessibilityState={{ selected }}
@@ -115,18 +133,9 @@ function WorkspaceRow({
             selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
         })}
         accessibilityLabel={label ? `${title}、${label}` : title}
-        accessibilityHint="長押しでカテゴリを移動"
-        onPointerDown={(event) => {
+        accessibilityHint="ドラッグまたは長押しでカテゴリを移動"
+        onPointerDown={() => {
           suppressPress.current = false;
-          prepareDrag(
-            tree.view.layout.platform,
-            event,
-            () => {
-              suppressPress.current = true;
-              tree.setDrag({ reference, from: categoryId });
-            },
-            () => tree.setDrag(null),
-          );
         }}
         onPress={() => {
           if (!suppressPress.current) tree.open(workspace);
