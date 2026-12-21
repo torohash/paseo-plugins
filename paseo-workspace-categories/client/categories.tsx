@@ -13,7 +13,6 @@ import { categorySettings, type Category } from "../shared/categories";
 import { CategoryDialog, WorkspaceDialog, type Edit, type WorkspaceMenu } from "./dialogs";
 import {
   collapseKey,
-  displayIndicator,
   layoutSettings,
   projectBadge,
   projectQuery,
@@ -140,7 +139,7 @@ function WorkspaceRow({
   if (!workspace) return null;
   const { colors, metrics } = tree;
   const title = workspace.title ?? workspace.name;
-  const indicator = displayIndicator(workspace, tree.reviewed);
+  const indicator = workspace.indicator;
   const label = indicator !== "done" && workspace.indicatorLabel;
   const time = workspace.statusEnteredAt;
   const selected = tree.selected === reference.key;
@@ -239,7 +238,7 @@ function CollapsedBadge({
   const keys = new Set(group.items.map((ref) => ref.key));
   const statuses = useWorkspaces({
     where: (w) => keys.has(w.ref.key),
-    groupBy: (w) => displayIndicator(w, tree.reviewed),
+    groupBy: (w) => w.indicator,
   });
   const indicator = projectBadge(statuses.map((status) => status.key));
   return (

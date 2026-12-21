@@ -116,27 +116,6 @@ export function selectedWorkspace(active: string | undefined, opening?: Opening)
   return opening && active === opening.from ? opening.target : active;
 }
 
-export function canReview(workspace: PluginWorkspaceSnapshot) {
-  return workspace.indicator === "attention" || workspace.indicator === "failed";
-}
-
-// A new turn on the same workspace must be able to request attention again.
-export function reviewKey(workspace: PluginWorkspaceSnapshot) {
-  return JSON.stringify([
-    workspace.ref.key,
-    workspace.indicator,
-    workspace.statusEnteredAt,
-    workspace.lastPromptAt,
-  ]);
-}
-
-export function displayIndicator(
-  workspace: PluginWorkspaceSnapshot,
-  reviewed: ReadonlySet<string>,
-) {
-  return canReview(workspace) && reviewed.has(reviewKey(workspace)) ? "done" : workspace.indicator;
-}
-
 const priority: WorkspaceIndicator[] = ["needs_input", "failed", "running", "waiting", "attention"];
 
 export function projectBadge(indicators: readonly string[]) {

@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  displayIndicator,
   projectBadge,
   projectQuery,
   relativeTime,
-  reviewKey,
   selectedWorkspace,
   sidebarMetrics,
   workspaceCategory,
@@ -42,26 +40,6 @@ for (const [description, active, pending, expected] of [
   ["leaving the workspace clears the highlight", undefined, opening, undefined],
 ]) {
   test(description, () => assert.equal(selectedWorkspace(active, pending), expected));
-}
-
-for (const indicator of ["attention", "failed", "running", "waiting", "needs_input", "done"]) {
-  const item = { ...workspace, indicator };
-  const expected = { attention: "done", failed: "done" }[indicator] ?? indicator;
-  test(`opening ${indicator} shows ${expected}`, () => {
-    assert.equal(displayIndicator(item, new Set([reviewKey(item)])), expected);
-  });
-}
-
-for (const [description, update] of [
-  ["another host", { ref: { key: "second:w" } }],
-  ["a later event", { statusEnteredAt: "2026-01-01T12:01:00Z" }],
-  ["another turn", { lastPromptAt: "2026-01-01T12:02:00Z" }],
-  ["a new failure", { indicator: "failed" }],
-]) {
-  test(`reviewing a workspace does not hide ${description}`, () => {
-    const item = { ...workspace, ...update };
-    assert.equal(displayIndicator(item, new Set([reviewKey(workspace)])), item.indicator);
-  });
 }
 
 for (const [states, expected] of [

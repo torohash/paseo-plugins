@@ -9,8 +9,6 @@ import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
   applyWorkspaceAction,
   type WorkspaceAction,
-  canReview,
-  reviewKey,
   selectedWorkspace,
   type Moves,
   type Opening,
@@ -23,31 +21,9 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
   const selected = selectedWorkspace(activeKey, opening);
   useEffect(() => setOpening(undefined), [activeKey]);
 
-  // The host clears attention on focus. Bridge the delay until the new snapshot
-  // arrives, retaining acknowledgements only for events still on the host.
-  const [reviewed, setReviewed] = useState(new Set<string>());
-  const unread = useWorkspaces({ where: canReview, groupBy: reviewKey });
-  const lastSelected = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    const changed = lastSelected.current !== selected;
-    lastSelected.current = selected;
-    setReviewed((previous) => {
-      const next = new Set<string>();
-      for (const event of unread) {
-        if (previous.has(event.key) || (changed && event.items[0].key === selected)) {
-          next.add(event.key);
-        }
-      }
-      return next;
-    });
-  }, [selected, unread]);
-
   function open(workspace: PluginWorkspaceSnapshot) {
     navigation.openWorkspace(workspace.ref);
     setOpening({ from: activeKey, target: workspace.ref.key });
-    if (canReview(workspace)) {
-      setReviewed((previous) => new Set(previous).add(reviewKey(workspace)));
-    }
   }
 
   // setMetadata can resolve before the collection publishes the change.
@@ -88,5 +64,5 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
     }
   }
 
-  return { selected, open, reviewed, moves, perform };
+  return { selected, open, moves, perform };
 }
