@@ -8,5 +8,8 @@ export const categorySettings = defineSettings({
   id: "categories",
   scope: "host",
   version: 1,
-  schema: z.object({ categories: z.array(category).default([]) }),
+  schema: z.object({
+    categories: z.array(category).default([]),
+    uncategorizedName: category.shape.name.default("未分類"),
+  }),
 });

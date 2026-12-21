@@ -1,13 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  usePaseo,
   useWorkspaces,
   type PluginSidebarViewProps,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
-import { canReview, reviewKey, selectedWorkspace, type Moves, type Opening } from "./model";
+import {
+  applyWorkspaceAction,
+  type WorkspaceAction,
+  canReview,
+  reviewKey,
+  selectedWorkspace,
+  type Moves,
+  type Opening,
+} from "./model";
 
 export function useSidebarState({ active, navigation }: PluginSidebarViewProps) {
+  const paseo = usePaseo();
   const activeKey = active.workspace?.key;
   const [opening, setOpening] = useState<Opening>();
   const selected = selectedWorkspace(activeKey, opening);
@@ -61,5 +71,22 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
     });
   }
 
-  return { selected, open, reviewed, moves, previewMove };
+  const pending = useRef(new Set<string>());
+  async function perform(reference: WorkspaceRef, action: WorkspaceAction) {
+    if (pending.current.has(reference.key)) {
+      throw new Error("このワークスペースの操作が完了するまでお待ちください");
+    }
+    pending.current.add(reference.key);
+    if (action.kind === "move") previewMove(reference, action.id);
+    try {
+      await applyWorkspaceAction(paseo, reference, action);
+    } catch (error) {
+      if (action.kind === "move") previewMove(reference, moves.get(reference.key));
+      throw error;
+    } finally {
+      pending.current.delete(reference.key);
+    }
+  }
+
+  return { selected, open, reviewed, moves, perform };
 }

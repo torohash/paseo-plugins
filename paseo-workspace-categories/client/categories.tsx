@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   useSettings,
@@ -8,9 +8,9 @@ import {
   type PluginSidebarViewProps,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ProjectIcon } from "@getpaseo/plugin/client/ui";
+import { Icon, ProjectIcon, useToast } from "@getpaseo/plugin/client/ui";
 import { categorySettings, type Category } from "../shared/categories";
-import { CategoryDialog, MoveDialog, type Edit } from "./dialogs";
+import { CategoryDialog, WorkspaceDialog, type Edit, type WorkspaceMenu } from "./dialogs";
 import {
   collapseKey,
   displayIndicator,
@@ -23,6 +23,9 @@ import {
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
+import { bindDropTarget, prepareDrag } from "./web";
+
+type Drag = { reference: WorkspaceRef; from: string | null; target?: string | null };
 
 interface Tree extends ReturnType<typeof useSidebarState> {
   view: PluginSidebarViewProps;
@@ -31,7 +34,10 @@ interface Tree extends ReturnType<typeof useSidebarState> {
   collapsed: Set<string>;
   toggle: (key: string) => Promise<boolean>;
   saving: boolean;
-  move: (ref: WorkspaceRef) => void;
+  uncategorizedName: string;
+  drag: Drag | null;
+  setDrag: (drag: Drag | null) => void;
+  showMenu: (menu: WorkspaceMenu) => void;
 }
 
 const centered = { alignItems: "center", justifyContent: "center" } as const;
@@ -69,7 +75,16 @@ function Timestamp({ date, tree }: { date: string; tree: Tree }) {
   );
 }
 
-function WorkspaceRow({ reference, tree }: { reference: WorkspaceRef; tree: Tree }) {
+function WorkspaceRow({
+  reference,
+  categoryId,
+  tree,
+}: {
+  reference: WorkspaceRef;
+  categoryId: string | null;
+  tree: Tree;
+}) {
+  const suppressPress = useRef(false);
   const workspace = useWorkspace(reference);
   const [hovered, setHovered] = useState(false);
   if (!workspace) return null;
@@ -79,47 +94,92 @@ function WorkspaceRow({ reference, tree }: { reference: WorkspaceRef; tree: Tree
   const label = indicator !== "done" && workspace.indicatorLabel;
   const time = workspace.statusEnteredAt;
   const selected = tree.selected === reference.key;
+  const showArchive = hovered || metrics.touch;
   return (
-    <Pressable
-      aria-selected={selected}
-      accessibilityRole="button"
-      accessibilityState={{ selected }}
-      hitSlop={{ top: 1, bottom: 1 }}
-      onHoverIn={() => setHovered(true)}
-      onHoverOut={() => setHovered(false)}
-      style={({ pressed }) => ({
-        ...row,
-        minHeight: metrics.rowHeight,
-        paddingVertical: metrics.rowPadding,
-        marginBottom: metrics.itemGap,
-        backgroundColor: selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
-      })}
-      accessibilityLabel={label ? `${title}、${label}` : title}
-      accessibilityHint="長押しでカテゴリを移動"
-      onPress={() => tree.open(workspace)}
-      onLongPress={() => tree.move(reference)}
+    <View
+      onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
+      onPointerLeave={() => setHovered(false)}
+      style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
     >
-      <View style={[centered, { width: metrics.icon, height: metrics.titleLine }]}>
-        <Status indicator={indicator} colors={colors} />
+      <Pressable
+        aria-selected={selected}
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        hitSlop={{ top: 1, bottom: 1 }}
+        style={({ pressed }) => ({
+          ...row,
+          minHeight: metrics.rowHeight,
+          paddingVertical: metrics.rowPadding,
+          paddingRight: metrics.actionSize * (showArchive ? 2 : 1) + 8,
+          backgroundColor:
+            selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
+        })}
+        accessibilityLabel={label ? `${title}、${label}` : title}
+        accessibilityHint="長押しでカテゴリを移動"
+        onPointerDown={(event) => {
+          suppressPress.current = false;
+          prepareDrag(
+            tree.view.layout.platform,
+            event,
+            () => {
+              suppressPress.current = true;
+              tree.setDrag({ reference, from: categoryId });
+            },
+            () => tree.setDrag(null),
+          );
+        }}
+        onPress={() => {
+          if (!suppressPress.current) tree.open(workspace);
+        }}
+        onLongPress={() => {
+          if (suppressPress.current) return;
+          suppressPress.current = tree.view.layout.platform === "web";
+          tree.showMenu({ reference, kind: "move" });
+        }}
+        onTouchEnd={(event) => {
+          // A browser can send the release click to the newly opened dialog.
+          if (suppressPress.current) event.preventDefault();
+        }}
+      >
+        <View style={[centered, { width: metrics.icon, height: metrics.titleLine }]}>
+          <Status indicator={indicator} colors={colors} />
+        </View>
+        <View style={[horizontal, { flex: 1, minWidth: 0, gap: 8 }]}>
+          {workspace.pinnedAt && <Icon name="Pin" size={14} color={colors.foregroundMuted} />}
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: colors.foreground,
+              fontSize: tree.view.theme.fontSize?.base ?? 14,
+              lineHeight: metrics.titleLine,
+              fontWeight: "400",
+              opacity: hovered ? 1 : 0.76,
+            }}
+          >
+            {title}
+          </Text>
+          {time && !hovered && <Timestamp key={time} date={time} tree={tree} />}
+        </View>
+      </Pressable>
+      <View style={[horizontal, { position: "absolute", right: 2 }]}>
+        {showArchive && (
+          <Action
+            name="Archive"
+            label={`${title}をアーカイブ`}
+            tree={tree}
+            onPress={() => tree.showMenu({ reference, kind: "archive" })}
+          />
+        )}
+        <Action
+          name="EllipsisVertical"
+          label={`${title}の操作`}
+          tree={tree}
+          onPress={() => tree.showMenu({ reference, kind: "menu" })}
+        />
       </View>
-      <View style={[horizontal, { flex: 1, minWidth: 0, gap: 8 }]}>
-        <Text
-          numberOfLines={1}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            color: colors.foreground,
-            fontSize: tree.view.theme.fontSize?.base ?? 14,
-            lineHeight: metrics.titleLine,
-            fontWeight: "400",
-            opacity: hovered ? 1 : 0.76,
-          }}
-        >
-          {title}
-        </Text>
-        {time && <Timestamp key={time} date={time} tree={tree} />}
-      </View>
-    </Pressable>
+    </View>
   );
 }
 
@@ -239,7 +299,9 @@ function Project({
         )}
       </View>
       {expanded &&
-        group.items.map((ref) => <WorkspaceRow key={ref.key} reference={ref} tree={tree} />)}
+        group.items.map((ref) => (
+          <WorkspaceRow key={ref.key} reference={ref} categoryId={categoryId} tree={tree} />
+        ))}
     </View>
   );
 }
@@ -293,10 +355,12 @@ function Section({
   ids: Set<string>;
   edit: (edit: Edit) => void;
 }) {
-  const { view, colors, metrics } = tree;
+  const { view, colors, metrics, drag } = tree;
+  const toast = useToast();
   const [hovered, setHovered] = useState(false);
   const id = category?.id ?? null;
-  const name = category?.name ?? "未分類";
+  const name = category?.name ?? tree.uncategorizedName;
+  const targeted = drag?.target === id;
   const key = collapseKey(id);
   const expanded = !tree.collapsed.has(key);
   const projects = useWorkspaces(projectQuery(id, ids, tree.moves));
@@ -305,16 +369,32 @@ function Section({
     fontSize: view.theme.fontSize?.sm ?? 12,
     lineHeight: metrics.textLine,
   };
+  function highlight(active: boolean) {
+    if (drag && active !== targeted) tree.setDrag({ ...drag, target: active ? id : undefined });
+  }
+  async function drop() {
+    if (!drag) return;
+    tree.setDrag(null);
+    try {
+      await tree.perform(drag.reference, { kind: "move", id });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  }
   return (
     <View>
       <View
+        ref={(node) =>
+          bindDropTarget(view.layout.platform, node, !!drag && drag.from !== id, highlight, drop)
+        }
         style={[
           horizontal,
           {
             marginHorizontal: -8,
             paddingRight: metrics.touch ? 0 : 10,
             borderTopWidth: metrics.touch ? 0 : 1,
-            borderTopColor: colors.border,
+            borderTopColor: targeted ? colors.accent : colors.border,
+            backgroundColor: targeted ? colors.selected : undefined,
             marginBottom: expanded ? 0 : metrics.foldedTail,
           },
         ]}
@@ -342,7 +422,14 @@ function Section({
             numberOfLines={1}
             style={[
               detail,
-              { flexShrink: 1, color: hovered ? colors.foreground : colors.foregroundMuted },
+              {
+                flexShrink: 1,
+                color: targeted
+                  ? colors.accent
+                  : hovered
+                    ? colors.foreground
+                    : colors.foregroundMuted,
+              },
             ]}
           >
             {name}
@@ -355,21 +442,19 @@ function Section({
             />
           )}
         </Pressable>
+        <Action
+          name="Pencil"
+          tree={tree}
+          label={`${name}の名前を変更`}
+          onPress={() => edit({ kind: "rename", category })}
+        />
         {category && (
-          <>
-            <Action
-              name="Pencil"
-              tree={tree}
-              label={`${name}の名前を変更`}
-              onPress={() => edit({ kind: "rename", category })}
-            />
-            <Action
-              name="Trash2"
-              tree={tree}
-              label={`${name}を削除`}
-              onPress={() => edit({ kind: "delete", category })}
-            />
-          </>
+          <Action
+            name="Trash2"
+            tree={tree}
+            label={`${name}を削除`}
+            onPress={() => edit({ kind: "delete", category })}
+          />
         )}
       </View>
       {expanded && (
@@ -420,7 +505,8 @@ export function Categories(view: PluginSidebarViewProps) {
   const layout = useSettings(layoutSettings);
   const state = useSidebarState(view);
   const [edit, setEdit] = useState<Edit | null>(null);
-  const [moving, setMoving] = useState<WorkspaceRef | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const [menu, setMenu] = useState<WorkspaceMenu | null>(null);
   const colors = sidebarColors(view.theme.colors);
   const { fontSize } = view.theme;
   const metrics = sidebarMetrics(
@@ -474,7 +560,10 @@ export function Categories(view: PluginSidebarViewProps) {
     view,
     colors,
     metrics,
-    move: setMoving,
+    drag,
+    setDrag,
+    showMenu: setMenu,
+    uncategorizedName: host.values.uncategorizedName,
     saving: layout.saving,
     collapsed: new Set(layout.values.collapsed),
     toggle(key) {
@@ -512,7 +601,7 @@ export function Categories(view: PluginSidebarViewProps) {
         failure("折りたたみ状態を保存できませんでした", layout.saveError, layout.reload)}
       {categories.length === 0 && (
         <Text style={[detail, { padding: 8 }]}>
-          ＋ でカテゴリを追加し、ワークスペースを長押しして移動できます。
+          ＋ でカテゴリを追加し、ワークスペースの ⋮ から「カテゴリへ移動」を選べます。
         </Text>
       )}
       {[...categories, null].map((category) => (
@@ -535,14 +624,15 @@ export function Categories(view: PluginSidebarViewProps) {
           }}
         />
       )}
-      {moving && (
-        <MoveDialog
-          reference={moving}
+      {menu && (
+        <WorkspaceDialog
+          menu={menu}
+          uncategorizedName={tree.uncategorizedName}
           categories={categories}
           theme={view.theme}
           moves={tree.moves}
-          previewMove={tree.previewMove}
-          close={() => setMoving(null)}
+          perform={tree.perform}
+          close={() => setMenu(null)}
         />
       )}
     </ScrollView>

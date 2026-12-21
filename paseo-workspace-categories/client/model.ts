@@ -3,6 +3,7 @@ import {
   type PluginWorkspaceSnapshot,
   type WorkspaceIndicator,
 } from "@getpaseo/plugin";
+import type { PluginPaseoApi, WorkspaceRef } from "@getpaseo/plugin/client";
 import { z } from "zod";
 
 export const layoutSettings = defineSettings({
@@ -25,6 +26,36 @@ export function workspaceCategory(
   return typeof id === "string" && ids.has(id) ? id : null;
 }
 
+export type WorkspaceAction =
+  | { kind: "move"; id: string | null }
+  | { kind: "rename"; title: string }
+  | { kind: "pin"; pinned: boolean }
+  | { kind: "archive" };
+
+export async function applyWorkspaceAction(
+  paseo: PluginPaseoApi,
+  reference: WorkspaceRef,
+  action: WorkspaceAction,
+) {
+  const workspace = paseo.workspaces.ref(reference);
+  switch (action.kind) {
+    case "move":
+      return workspace.setMetadata({ workspaceCategory: action.id });
+    case "rename":
+      return workspace.setTitle(action.title);
+    case "pin":
+      return workspace.setPinned(action.pinned);
+    case "archive": {
+      const result = await workspace.archive();
+      if (result.error) throw new Error(result.error);
+      if (!result.archivedAt) {
+        const warnings = result.warnings?.map((warning) => warning.message).join("\n");
+        throw new Error(warnings || "ワークスペースをアーカイブできませんでした");
+      }
+    }
+  }
+}
+
 export function projectQuery(
   categoryId: string | null,
   categoryIds: ReadonlySet<string>,
@@ -32,10 +63,17 @@ export function projectQuery(
 ) {
   return {
     where(workspace: PluginWorkspaceSnapshot) {
-      return categoryId === workspaceCategory(workspace, categoryIds, moves);
+      return (
+        !workspace.archivingAt && categoryId === workspaceCategory(workspace, categoryIds, moves)
+      );
     },
     groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
-    orderBy: ["statusEnteredAt", "desc"] as const,
+    orderBy(a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) {
+      return (
+        Number(!!b.pinnedAt) - Number(!!a.pinnedAt) ||
+        (b.statusEnteredAt ?? "").localeCompare(a.statusEnteredAt ?? "")
+      );
+    },
   };
 }
 
