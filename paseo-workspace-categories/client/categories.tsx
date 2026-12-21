@@ -1,14 +1,14 @@
 import {
   DndContext,
   TouchSensor,
-  pointerWithin,
   useDraggable,
   useDroppable,
   useSensor,
   useSensors,
   type DragEndEvent,
+  type UniqueIdentifier,
 } from "@dnd-kit/core";
-import { useEffect, useState, type Ref } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   useHosts,
@@ -49,7 +49,7 @@ import {
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { hasCoarsePointer, RowMouseSensor } from "./web";
+import { hasCoarsePointer, headerCollision, RowMouseSensor } from "./web";
 
 type ProjectMenu = { kind: "project"; reference: ProjectRef; name: string };
 
@@ -84,6 +84,8 @@ interface Tree extends ReturnType<typeof useSidebarState> {
 
 const centered = { alignItems: "center", justifyContent: "center" } as const;
 const horizontal = { flexDirection: "row", alignItems: "center" } as const;
+// The default 20% vertical band scrolls visible headers out from under the pointer.
+const dragAutoScroll = { threshold: { x: 0.2, y: 0.025 } };
 
 const row = {
   ...horizontal,
@@ -561,8 +563,9 @@ export function Categories(view: PluginSidebarViewProps) {
   const hosts = useHosts();
   const toast = useToast();
   const projects = useProjects({ groupBy: (project) => project.displayName });
+  const releaseTarget = useRef<UniqueIdentifier | undefined>(undefined);
   const sensors = useSensors(
-    useSensor(RowMouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(RowMouseSensor, { activationConstraint: { distance: 6 }, releaseTarget }),
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
   );
   const [edit, setEdit] = useState<Edit | null>(null);
@@ -618,10 +621,11 @@ export function Categories(view: PluginSidebarViewProps) {
   const moveProject = (ref: ProjectRef, id: string | null) =>
     host.save(assignProject(host.values, ref.key, id), host.revision);
 
-  async function drop({ active, over }: DragEndEvent) {
+  async function drop({ active, activatorEvent, over }: DragEndEvent) {
     const reference: ProjectRef | WorkspaceRef | undefined = active.data.current?.reference;
-    if (!reference || !over || typeof over.id !== "string") return;
-    const id = over.id === "" ? null : over.id;
+    const target = activatorEvent.type === "mousedown" ? releaseTarget.current : over?.id;
+    if (!reference || typeof target !== "string") return;
+    const id = target === "" ? null : target;
     // Settings failures appear inline with a reload action for revision conflicts.
     if (reference.kind === "project") return moveProject(reference, id);
     try {
@@ -745,7 +749,12 @@ export function Categories(view: PluginSidebarViewProps) {
     </ScrollView>
   );
   return view.layout.platform === "web" ? (
-    <DndContext sensors={sensors} collisionDetection={pointerWithin} onDragEnd={drop}>
+    <DndContext
+      sensors={sensors}
+      collisionDetection={headerCollision}
+      autoScroll={dragAutoScroll}
+      onDragEnd={drop}
+    >
       {list}
     </DndContext>
   ) : (
