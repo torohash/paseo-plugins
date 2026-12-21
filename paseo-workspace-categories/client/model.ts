@@ -30,7 +30,16 @@ export type WorkspaceAction =
   | { kind: "move"; id: string | null }
   | { kind: "rename"; title: string }
   | { kind: "pin"; pinned: boolean }
-  | { kind: "archive" };
+  | { kind: "archive"; force?: boolean };
+
+export class ArchiveWarningsError extends Error {
+  readonly warnings: string[];
+  constructor(warnings: string[]) {
+    super(warnings.join("\n"));
+    this.name = "ArchiveWarningsError";
+    this.warnings = warnings;
+  }
+}
 
 export async function applyWorkspaceAction(
   paseo: PluginPaseoApi,
@@ -46,12 +55,14 @@ export async function applyWorkspaceAction(
     case "pin":
       return workspace.setPinned(action.pinned);
     case "archive": {
-      const result = await workspace.archive();
+      const result = action.force ? await workspace.archive({ force: true }) : await workspace.archive();
       if (result.error) throw new Error(result.error);
       if (!result.archivedAt) {
-        const warnings = result.warnings?.map((warning) => warning.message).join("\n");
-        throw new Error(warnings || "ワークスペースをアーカイブできませんでした");
+        const warnings = result.warnings?.map((warning) => warning.message) ?? [];
+        if (warnings.length > 0) throw new ArchiveWarningsError(warnings);
+        throw new Error("ワークスペースをアーカイブできませんでした");
       }
+      return result;
     }
   }
 }

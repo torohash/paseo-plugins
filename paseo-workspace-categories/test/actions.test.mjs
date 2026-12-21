@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyWorkspaceAction, projectQuery } from "../client/model.ts";
+import { applyWorkspaceAction, ArchiveWarningsError, projectQuery } from "../client/model.ts";
 import { bindDropTarget, hitTestDropTarget } from "../client/web.ts";
 
 const reference = { key: "second:w", id: "w", hostId: "second" };
@@ -41,6 +41,24 @@ for (const [result, message] of [
     );
   });
 }
+
+test("forced archive asks the host to archive despite warnings", async (t) => {
+  const call = t.mock.fn(async () => ({ archivedAt: "2026-01-01T00:00:00Z", error: null }));
+  const ref = t.mock.fn(() => ({ archive: call }));
+  await applyWorkspaceAction({ workspaces: { ref } }, reference, { kind: "archive", force: true });
+  assert.deepEqual(call.mock.calls.map((c) => c.arguments), [[{ force: true }]]);
+});
+
+test("blocked archive surfaces the host warnings", async () => {
+  const warnings = [{ message: "未コミットの変更があります" }];
+  const ref = () => ({
+    archive: async () => ({ archivedAt: null, error: null, warnings }),
+  });
+  await assert.rejects(
+    applyWorkspaceAction({ workspaces: { ref } }, reference, { kind: "archive" }),
+    (error) => error instanceof ArchiveWarningsError && error.warnings[0] === warnings[0].message,
+  );
+});
 
 test("archiving workspaces disappear even during a category move", () => {
   const moves = new Map([[reference.key, "a"]]);

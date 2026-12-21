@@ -74,11 +74,9 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
     await expect.poll(() => paseo.settings().uncategorizedName).toBe("Inbox");
   });
 
-  await test.step("Archive using the row action and confirmation dialog", async () => {
+  await test.step("Archive a clean workspace directly without a confirmation dialog", async () => {
     await row.hover();
     await button("Drag meをアーカイブ").click();
-    await expect(dialog).toContainText("「Drag me」をアーカイブしますか？");
-    await button("アーカイブ").click();
     await expect(dialog).toBeHidden();
     await expect(row).toHaveCount(0);
     await expect(section("Review")).toContainText("ワークスペースがありません");

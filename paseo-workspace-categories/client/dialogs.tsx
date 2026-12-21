@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text } from "react-native";
-import { workspaceCategory, type Moves, type WorkspaceAction } from "./model";
+import { ArchiveWarningsError, workspaceCategory, type Moves, type WorkspaceAction } from "./model";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useWorkspace, type SettingsState, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
@@ -169,6 +169,8 @@ export function WorkspaceDialog({
   const [kind, setKind] = useState<WorkspaceMenu["kind"] | "rename">(menu.kind);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [warnings, setWarnings] = useState<string[] | null>(null);
+  const attempted = useRef(false);
 
   async function run(action: WorkspaceAction) {
     if (!workspace || pending) return;
@@ -178,31 +180,92 @@ export function WorkspaceDialog({
       await perform(reference, action);
       close();
     } catch (error) {
+      if (error instanceof ArchiveWarningsError) {
+        setWarnings(error.warnings);
+        setPending(false);
+        return;
+      }
       setError(error instanceof Error ? error.message : String(error));
       setPending(false);
     }
   }
 
+  useEffect(() => {
+    if (menu.kind !== "archive" || !workspace || attempted.current) return;
+    attempted.current = true;
+    void run({ kind: "archive" });
+  }, [menu.kind, workspace]);
+
   const name = workspace ? (workspace.title ?? workspace.name) : "ワークスペースが見つかりません";
-  if (workspace && (kind === "rename" || kind === "archive")) {
-    const archive = kind === "archive";
+  if (workspace && kind === "archive") {
+    if (warnings) {
+      const { colors, fontSize } = theme;
+      const text = { color: colors.foreground, fontSize: fontSize?.base ?? 14 };
+      return (
+        <Modal
+          open
+          title="ワークスペースをアーカイブ"
+          onOpenChange={(open) => {
+            if (!open && !pending) close();
+          }}
+        >
+          <Modal.Content contentContainerStyle={{ padding: 16, gap: 12 }}>
+            <Text style={text}>「{name}」をアーカイブしますか？</Text>
+            {warnings.map((warning) => (
+              <Text key={warning} style={{ ...text, color: colors.foregroundMuted }}>
+                {warning}
+              </Text>
+            ))}
+            {error && (
+              <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
+                {error}
+              </Text>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              disabled={pending}
+              onPress={() => void run({ kind: "archive", force: true })}
+              style={({ pressed }) => ({
+                alignItems: "center",
+                padding: 12,
+                borderRadius: 8,
+                backgroundColor: colors.statusDanger,
+                opacity: pending || pressed ? 0.6 : 1,
+              })}
+            >
+              <Text style={{ ...text, fontWeight: "600", color: colors.accentForeground }}>
+                アーカイブ
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={pending}
+              onPress={close}
+              style={({ pressed }) => ({
+                alignItems: "center",
+                padding: 12,
+                borderRadius: 8,
+                backgroundColor: pressed ? colors.surface2 : colors.surface1,
+              })}
+            >
+              <Text style={text}>キャンセル</Text>
+            </Pressable>
+          </Modal.Content>
+        </Modal>
+      );
+    }
+    return null;
+  }
+  if (workspace && kind === "rename") {
     return (
       <EditDialog
         theme={theme}
-        title={archive ? "ワークスペースをアーカイブ" : "ワークスペース名を変更"}
+        title="ワークスペース名を変更"
         label="ワークスペース名"
         initialName={name}
-        confirmation={
-          archive
-            ? {
-                message: `「${name}」をアーカイブしますか？`,
-                button: "アーカイブ",
-              }
-            : undefined
-        }
         pending={pending}
         error={error}
-        save={(title) => run(archive ? { kind: "archive" } : { kind: "rename", title })}
+        save={(title) => run({ kind: "rename", title })}
         close={close}
       />
     );
