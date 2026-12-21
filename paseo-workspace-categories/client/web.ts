@@ -66,3 +66,8 @@ export function bindDropTarget(
   const header = node as unknown as DomNode;
   header.__paseoDropTarget = enabled ? { highlight, drop } : null;
 }
+
+export function hasCoarsePointer() {
+  const scope = globalThis as unknown as { matchMedia(query: string): { matches: boolean } };
+  return scope.matchMedia("(pointer: coarse)").matches;
+}
