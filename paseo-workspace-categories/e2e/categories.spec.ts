@@ -28,19 +28,70 @@ async function openSidebar(page: Page, url: string) {
   return button;
 }
 
-async function dragToHeader(page: Page, source: Locator, category: Locator) {
-  const header = category.locator("..");
-  const transparent = "rgba(0, 0, 0, 0)";
-  await expect(header).toHaveCSS("background-color", transparent);
+const transparent = "rgba(0, 0, 0, 0)";
+
+async function dragOver(page: Page, source: Locator, category: Locator, steps = 12) {
   const start = await center(source);
   const end = await center(category);
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
-  await page.mouse.move(end.x, end.y, { steps: 12 });
+  await page.mouse.move(end.x, end.y, { steps });
+}
+
+async function dragToHeader(page: Page, source: Locator, category: Locator, steps?: number) {
+  const header = category.locator("..");
+  await expect(header).toHaveCSS("background-color", transparent);
+  await dragOver(page, source, category, steps);
   await expect(header).not.toHaveCSS("background-color", transparent);
   await page.mouse.up();
   await expect(header).toHaveCSS("background-color", transparent);
 }
+
+test("row actions cannot start a drag and leaving a header clears the target", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  const category = button("未分類");
+  const header = category.locator("..");
+  await button("example").hover();
+  for (const name of ["exampleでワークスペースを作成", "Drag meの操作"]) {
+    await dragOver(page, button(name), category);
+    await expect(header).toHaveCSS("background-color", transparent);
+    await page.mouse.up();
+  }
+
+  const row = button("Drag me");
+  await dragOver(page, row, category);
+  await expect(header).not.toHaveCSS("background-color", transparent);
+  const outside = await center(button("カテゴリを追加"));
+  await page.mouse.move(outside.x, outside.y);
+  await expect(header).toHaveCSS("background-color", transparent);
+  await page.mouse.up();
+  await expect(row).toHaveAttribute("aria-selected", "false");
+  await expect(page.getByRole("dialog")).toBeHidden();
+});
+
+test("the first mouse move can reach a header without another move before release", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  await button("カテゴリを追加").click();
+  await page.getByRole("textbox", { name: "カテゴリ名" }).fill("Review");
+  await button("保存").click();
+  const review = button("Review");
+  await expect(review).toBeVisible();
+  const [category] = paseo.settings().categories;
+  const row = button("Drag me");
+
+  await dragToHeader(page, row.getByText("Drag me"), review, 1);
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(category.id);
+  await expect(row).toHaveAttribute("aria-selected", "false");
+  await dragToHeader(page, row, button("未分類"), 1);
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+
+  const project = button("example");
+  await dragToHeader(page, project.getByText("example"), review, 1);
+  await expect.poll(() => Object.values(paseo.settings().projectCategories)).toEqual([category.id]);
+  await expect(review.locator("../..").locator(project)).toHaveAttribute("aria-expanded", "true");
+  await dragToHeader(page, project, button("未分類"), 1);
+  await expect.poll(() => paseo.settings().projectCategories).toEqual({});
+});
 
 test("mouse drags move a project, override a workspace and clear both assignments", async ({ page, paseo }) => {
   const button = await openSidebar(page, paseo.url);
