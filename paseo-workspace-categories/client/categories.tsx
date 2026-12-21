@@ -39,10 +39,11 @@ function Row({
         flexDirection: "row",
         alignItems: "center",
         gap: 7,
-        borderRadius: 6,
-        minHeight: view.layout.compact ? 42 : 30,
+        borderRadius: 8,
+        minHeight: view.layout.compact ? 44 : 32,
         paddingLeft: indent,
-        paddingRight: 8,
+        paddingRight: 10,
+        marginHorizontal: 4,
         flexShrink: 1,
         backgroundColor:
           pressed || props.accessibilityState?.selected
@@ -87,43 +88,72 @@ function WorkspaceRow({
     running: colors.accent,
     failed: colors.statusDanger,
     needs_input: colors.statusWarning,
-    waiting: colors.foregroundMuted,
+    waiting: colors.accent,
     attention: colors.statusSuccess,
-    done: colors.foregroundMuted,
+    done: colors.statusSuccess,
   }[indicator];
   const selected = view.active.workspace?.key === reference.key;
   return (
     <Row
       view={view}
-      indent={40}
+      indent={28}
       accessibilityState={{ selected }}
       accessibilityLabel={label ? `${title}、${label}` : title}
       accessibilityHint="長押しでカテゴリを移動"
       onPress={() => view.navigation.openWorkspace(reference)}
       onLongPress={() => move(reference)}
     >
-      <View
-        style={{
-          width: 8,
-          height: 8,
-          borderRadius: 4,
-          backgroundColor: color,
-          opacity: indicator === "done" ? 0.5 : 1,
-        }}
-      />
+      <View style={{ width: 12, height: 12, alignItems: "center", justifyContent: "center" }}>
+        {indicator === "running" ? (
+          <View
+            style={{
+              width: 12,
+              height: 12,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: colors.accent,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent }} />
+          </View>
+        ) : indicator === "waiting" ? (
+          <View
+            style={{
+              width: 11,
+              height: 11,
+              borderRadius: 6,
+              borderWidth: 1.5,
+              borderColor: colors.accent,
+            }}
+          />
+        ) : (
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 4,
+              backgroundColor: color,
+              opacity: indicator === "done" ? 0.85 : 1,
+            }}
+          />
+        )}
+      </View>
       <Text
         numberOfLines={1}
         style={{
           flex: 1,
           color: colors.foreground,
-          fontSize: fontSize?.base ?? 14,
+          fontSize: fontSize?.base ?? 13,
+          lineHeight: 17,
           fontWeight: selected ? "500" : "400",
         }}
       >
         {title}
       </Text>
       {time && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 11 }}>
           {relativeTime(time, now)}
         </Text>
       )}
@@ -151,21 +181,16 @@ function Project({
     <View>
       <Row
         view={view}
-        indent={18}
+        indent={10}
         accessibilityLabel={name}
         accessibilityState={{ expanded }}
         onPress={() => toggle(key)}
         disabled={saving}
       >
-        <Icon
-          name={expanded ? "ChevronDown" : "ChevronRight"}
-          size={14}
-          color={colors.foregroundMuted}
-        />
         {project.ref ? (
-          <ProjectIcon project={project.ref} displayName={name} size={16} />
+          <ProjectIcon project={project.ref} displayName={name} size={18} />
         ) : (
-          <Icon name="Folder" size={16} color={colors.foregroundMuted} />
+          <Icon name="Folder" size={18} color={colors.foregroundMuted} />
         )}
         <Text
           numberOfLines={1}
@@ -173,11 +198,17 @@ function Project({
             flex: 1,
             color: colors.foreground,
             fontWeight: "500",
-            fontSize: fontSize?.base ?? 14,
+            fontSize: fontSize?.base ?? 13,
+            lineHeight: 17,
           }}
         >
           {name}
         </Text>
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronRight"}
+          size={14}
+          color={colors.foregroundMuted}
+        />
       </Row>
       {expanded &&
         group.items.map((ref) => (
@@ -207,18 +238,19 @@ function Section({
   const projects = useWorkspaces(projectQuery(id, ids));
   const detail = { color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 };
   return (
-    <View style={{ marginTop: 6 }}>
+    <View style={{ marginTop: 10 }}>
       <View style={{ flexDirection: "row", alignItems: "center" }}>
         <View style={{ flex: 1 }}>
           <Row
             view={view}
+            indent={10}
             accessibilityLabel={name}
             accessibilityState={{ expanded }}
             onPress={() => toggle(key)}
             disabled={saving}
           >
             <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={14} color={detail.color} />
-            <Text numberOfLines={1} style={{ ...detail, fontWeight: "600", flex: 1 }}>
+            <Text numberOfLines={1} style={{ ...detail, fontSize: fontSize?.base ?? 13, lineHeight: 17, fontWeight: "600", flex: 1 }}>
               {name}
             </Text>
           </Row>
@@ -304,7 +336,7 @@ export function Categories(view: ViewProps) {
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       contentContainerStyle={{ paddingHorizontal: 5, paddingBottom: 16 }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 8 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: 12, paddingTop: 4, paddingBottom: 2 }}>
         <Text accessibilityRole="header" style={{ ...detail, flex: 1, fontWeight: "600" }}>
           カテゴリ
         </Text>
@@ -315,7 +347,7 @@ export function Categories(view: ViewProps) {
       {layout.saveError &&
         failure("折りたたみ状態を保存できませんでした", layout.saveError, layout.reload)}
       {categories.length === 0 && (
-        <Text style={{ ...detail, paddingHorizontal: 8, paddingVertical: 4 }}>
+        <Text style={{ ...detail, paddingHorizontal: 12, paddingVertical: 8, lineHeight: 16 }}>
           ＋ でカテゴリを追加し、ワークスペースを長押しして移動できます。
         </Text>
       )}
