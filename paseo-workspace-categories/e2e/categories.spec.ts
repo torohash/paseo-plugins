@@ -640,7 +640,6 @@ test.describe("touch sidebar", () => {
     await expect(button("Renamed").locator("../..").locator(row)).toBeVisible();
     expect(Object.values(paseo.settings().projectCategories)).toEqual([categoryId]);
     await button("Renamedを削除").tap();
-    await button("削除").tap();
     await expect(button("未分類").locator("../..").locator(row)).toBeVisible();
     await expectAbove(row, sibling);
     expect(paseo.settings().projectCategories).toEqual({});

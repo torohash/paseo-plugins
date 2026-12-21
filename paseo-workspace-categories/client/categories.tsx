@@ -36,6 +36,7 @@ import {
   categoryIndex,
   type CategoryIndex,
   collapseKey,
+  deleteCategory,
   displayIndicator,
   type DropTarget,
   layoutSettings,
@@ -171,6 +172,7 @@ interface Tree extends ReturnType<typeof useSidebarState> {
   index: CategoryIndex;
   showMenu: (menu: WorkspaceMenu | ProjectMenu) => void;
   archive: (reference: WorkspaceRef, force?: boolean) => Promise<void>;
+  removeCategory: (category: Category) => Promise<boolean>;
   hostLabel: (hostId: string) => string | null;
   projects: readonly Group<ProjectRef>[];
 }
@@ -614,7 +616,7 @@ function Section({
             name="Trash2"
             tree={tree}
             label={`${name}を削除`}
-            onPress={() => edit({ kind: "delete", category })}
+            onPress={() => void tree.removeCategory(category)}
           />
         )}
       </View>
@@ -826,6 +828,9 @@ export function Categories(view: PluginSidebarViewProps) {
         }
       }
     },
+    async removeCategory(category) {
+      return host.save(deleteCategory(host.values, category.id), host.revision);
+    },
     uncategorizedName: host.values.uncategorizedName,
     saving: layout.saving || !!pendingOrder,
     order: pendingOrder ?? layout.values.order,
@@ -867,11 +872,6 @@ export function Categories(view: PluginSidebarViewProps) {
         failure("カテゴリを保存できませんでした", host.saveError, host.reload)}
       {layout.saveError &&
         failure("表示設定を保存できませんでした", layout.saveError, layout.reload)}
-      {categories.length === 0 && (
-        <Text style={[detail, { padding: 8 }]}>
-          ＋ でカテゴリを追加し、プロジェクトやワークスペースを分類できます。
-        </Text>
-      )}
       {[...categories, null].map((category) => (
         <Section key={category?.id ?? ""} tree={tree} category={category} edit={setEdit} />
       ))}

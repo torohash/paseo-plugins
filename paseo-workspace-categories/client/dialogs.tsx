@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Pressable, Text } from "react-native";
 import {
-  deleteCategory,
   workspaceCategory,
   workspaceTarget,
   type CategoryIndex,
@@ -16,8 +15,7 @@ import type { categorySettings, Category } from "../shared/categories";
 type DialogProps = { theme: PluginTheme; close: () => void };
 export type Edit =
   | { kind: "add" }
-  | { kind: "rename"; category: Category | null }
-  | { kind: "delete"; category: Category };
+  | { kind: "rename"; category: Category | null };
 
 function EditDialog({
   theme,
@@ -134,9 +132,7 @@ export function CategoryDialog({
   settings: Extract<SettingsState<typeof categorySettings.schema>, { status: "ready" }>;
 }) {
   const [{ values, revision }] = useState(settings);
-  const title = { add: "カテゴリを追加", rename: "カテゴリ名を変更", delete: "カテゴリを削除" }[
-    edit.kind
-  ];
+  const title = edit.kind === "add" ? "カテゴリを追加" : "カテゴリ名を変更";
   async function save(name: string) {
     let { categories, uncategorizedName } = values;
     if (edit.kind === "add") {
@@ -149,9 +145,6 @@ export function CategoryDialog({
       } else {
         uncategorizedName = name;
       }
-    } else {
-      if (await settings.save(deleteCategory(values, edit.category.id), revision)) close();
-      return;
     }
     if (await settings.save({ ...values, categories, uncategorizedName }, revision)) close();
   }
@@ -161,14 +154,6 @@ export function CategoryDialog({
       title={title}
       label="カテゴリ名"
       initialName={edit.kind === "add" ? "" : (edit.category?.name ?? values.uncategorizedName)}
-      confirmation={
-        edit.kind === "delete"
-          ? {
-              message: `「${edit.category.name}」を削除しますか？ 所属するプロジェクトは「${values.uncategorizedName}」に戻り、個別指定のワークスペースはプロジェクトの分類に従います。`,
-              button: "削除",
-            }
-          : undefined
-      }
       pending={settings.saving}
       error={settings.saveError}
       save={save}
