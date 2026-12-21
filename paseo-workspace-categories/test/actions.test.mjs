@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { applyWorkspaceAction, projectQuery } from "../client/model.ts";
-import { bindDropTarget, prepareDrag } from "../client/web.ts";
+import { bindDragSource, bindDropTarget } from "../client/web.ts";
 
 const reference = { key: "second:w", id: "w", hostId: "second" };
 
@@ -57,38 +57,40 @@ test("pinned rows come first, then recent activity, then missing timestamps", ()
   assert.deepEqual([idle, older, newer, pinned].sort(orderBy), [pinned, newer, older, idle]);
 });
 
-test("pressing a row only arms dragging until the browser starts a drag", () => {
-  const row = {};
+test("a web row is draggable before the pointer goes down and reports drag start/end", () => {
+  const listeners = new Map();
+  const row = {
+    draggable: false,
+    addEventListener(type, listener) {
+      listeners.set(type, listener);
+    },
+    removeEventListener(type) {
+      listeners.delete(type);
+    },
+  };
   const events = [];
-  prepareDrag(
+  const cleanup = bindDragSource(
     "web",
-    { currentTarget: row, nativeEvent: { pointerType: "mouse", button: 0 } },
+    row,
     () => events.push("start"),
     () => events.push("end"),
   );
   assert.equal(row.draggable, true);
   assert.deepEqual(events, []);
   const dataTransfer = { setData() {} };
-  row.ondragstart({ dataTransfer });
+  listeners.get("dragstart")({ dataTransfer });
   assert.equal(dataTransfer.effectAllowed, "move");
-  row.ondragend();
+  listeners.get("dragend")();
   assert.deepEqual(events, ["start", "end"]);
+  cleanup();
+  assert.equal(row.draggable, false);
+  assert.equal(listeners.size, 0);
 });
 
-for (const [platform, pointerType, button] of [
-  ["web", "touch", 0],
-  ["web", "mouse", 2],
-  ["ios", "touch", 0],
-  ["android", "touch", 0],
-]) {
-  test(`${platform} ${pointerType} button ${button} leaves native dragging off`, () => {
-    const row = {};
-    prepareDrag(
-      platform,
-      { currentTarget: row, nativeEvent: { pointerType, button } },
-      assert.fail,
-      assert.fail,
-    );
+for (const [platform] of [["ios"], ["android"]]) {
+  test(`${platform} leaves native dragging off`, () => {
+    const row = { draggable: false };
+    bindDragSource(platform, row, assert.fail, assert.fail);
     assert.ok(!row.draggable);
   });
 }
