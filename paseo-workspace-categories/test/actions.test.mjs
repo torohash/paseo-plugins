@@ -57,17 +57,34 @@ test("pinned rows come first, then recent activity, then missing timestamps", ()
   assert.deepEqual([idle, older, newer, pinned].sort(orderBy), [pinned, newer, older, idle]);
 });
 
-test("a web row is draggable before the pointer goes down and reports drag start/end", () => {
-  const listeners = new Map();
+test("a web row drags with pointer events and drops on a registered target", (t) => {
+  const scope = globalThis;
+  const previousWindow = scope.window;
+  const previousDocument = scope.document;
+  t.after(() => {
+    scope.window = previousWindow;
+    scope.document = previousDocument;
+  });
+  const rowListeners = new Map();
+  const windowListeners = new Map();
   const row = {
-    draggable: false,
     addEventListener(type, listener) {
-      listeners.set(type, listener);
+      rowListeners.set(type, listener);
     },
     removeEventListener(type) {
-      listeners.delete(type);
+      rowListeners.delete(type);
     },
   };
+  const targetNode = { parentElement: null, __paseoDropTarget: null };
+  scope.window = {
+    addEventListener(type, listener) {
+      windowListeners.set(type, listener);
+    },
+    removeEventListener(type) {
+      windowListeners.delete(type);
+    },
+  };
+  scope.document = { elementFromPoint: () => targetNode };
   const events = [];
   const cleanup = bindDragSource(
     "web",
@@ -75,31 +92,71 @@ test("a web row is draggable before the pointer goes down and reports drag start
     () => events.push("start"),
     () => events.push("end"),
   );
-  assert.equal(row.draggable, true);
-  assert.deepEqual(events, []);
-  const dataTransfer = { setData() {} };
-  listeners.get("dragstart")({ dataTransfer });
-  assert.equal(dataTransfer.effectAllowed, "move");
-  listeners.get("dragend")();
-  assert.deepEqual(events, ["start", "end"]);
+  bindDropTarget(
+    "web",
+    targetNode,
+    true,
+    (active) => events.push(active),
+    () => events.push("drop"),
+  );
+  rowListeners.get("pointerdown")({ pointerType: "mouse", button: 0, clientX: 0, clientY: 0 });
+  assert.equal(windowListeners.size, 3);
+  windowListeners.get("pointermove")({ clientX: 10, clientY: 0, preventDefault() {} });
+  windowListeners.get("pointerup")({
+    clientX: 10,
+    clientY: 0,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.deepEqual(events, ["start", true, false, "drop", "end"]);
+  assert.equal(windowListeners.size, 1);
   cleanup();
-  assert.equal(row.draggable, false);
-  assert.equal(listeners.size, 0);
+  assert.equal(rowListeners.size, 0);
 });
 
-for (const [platform] of [["ios"], ["android"]]) {
-  test(`${platform} leaves native dragging off`, () => {
-    const row = { draggable: false };
-    bindDragSource(platform, row, assert.fail, assert.fail);
-    assert.ok(!row.draggable);
+for (const [platform, pointerType, button] of [
+  ["web", "touch", 0],
+  ["web", "mouse", 2],
+  ["ios", "touch", 0],
+  ["android", "touch", 0],
+]) {
+  test(`${platform} ${pointerType} button ${button} leaves native dragging off`, (t) => {
+    const scope = globalThis;
+    const previousWindow = scope.window;
+    const previousDocument = scope.document;
+    t.after(() => {
+      scope.window = previousWindow;
+      scope.document = previousDocument;
+    });
+    const rowListeners = new Map();
+    const windowListeners = new Map();
+    scope.window = {
+      addEventListener(type, listener) {
+        windowListeners.set(type, listener);
+      },
+      removeEventListener(type) {
+        windowListeners.delete(type);
+      },
+    };
+    scope.document = { elementFromPoint: () => null };
+    const row = {
+      addEventListener(type, listener) {
+        rowListeners.set(type, listener);
+      },
+      removeEventListener(type) {
+        rowListeners.delete(type);
+      },
+    };
+    const cleanup = bindDragSource(platform, row, assert.fail, assert.fail);
+    rowListeners.get("pointerdown")?.({ pointerType, button, clientX: 0, clientY: 0 });
+    assert.equal(windowListeners.size, 0);
+    cleanup();
   });
 }
 
-test("a drop target highlights across child elements, clears on leave and accepts one drop", () => {
-  const child = {};
-  const header = { contains: (element) => element === child };
+test("a drop target registers highlight and drop callbacks", () => {
+  const header = {};
   const events = [];
-  const drag = { dataTransfer: {}, preventDefault() {} };
   bindDropTarget(
     "web",
     header,
@@ -107,13 +164,10 @@ test("a drop target highlights across child elements, clears on leave and accept
     (active) => events.push(active),
     () => events.push("drop"),
   );
-  header.ondragenter(drag);
-  header.ondragleave({ relatedTarget: child });
-  header.ondragleave({ relatedTarget: null });
-  header.ondragover(drag);
-  assert.equal(drag.dataTransfer.dropEffect, "move");
-  header.ondrop(drag);
-  assert.deepEqual(events, [true, false, true, "drop"]);
+  header.__paseoDropTarget.highlight(true);
+  header.__paseoDropTarget.highlight(false);
+  header.__paseoDropTarget.drop();
+  assert.deepEqual(events, [true, false, "drop"]);
   bindDropTarget("web", header, false, assert.fail, assert.fail);
-  assert.equal(header.ondrop, null);
+  assert.equal(header.__paseoDropTarget, null);
 });
