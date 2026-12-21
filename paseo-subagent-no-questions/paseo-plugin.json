@@ -1,0 +1,9 @@
+{
+  "id": "paseo-subagent-no-questions",
+  "name": "Subagent No Questions",
+  "description": "Deny question requests from subagents so they ask their parent agent instead of the user.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.1"
+  }
+}
