@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
+  useAgents,
   usePaseo,
   useWorkspaces,
   type PluginSidebarViewProps,
@@ -7,12 +8,18 @@ import {
 } from "@getpaseo/plugin/client";
 import type { PluginWorkspaceSnapshot } from "@getpaseo/plugin";
 import {
+  agentAttention,
   applyWorkspaceAction,
-  type WorkspaceAction,
+  canReview,
+  reviewAttention,
   selectedWorkspace,
+  workspaceEvent,
   type Moves,
   type Opening,
+  type Reviews,
+  type WorkspaceAction,
 } from "./model";
+import { appFocused, subscribeFocus } from "./web";
 
 export function useSidebarState({ active, navigation }: PluginSidebarViewProps) {
   const paseo = usePaseo();
@@ -21,9 +28,28 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
   const selected = selectedWorkspace(activeKey, opening);
   useEffect(() => setOpening(undefined), [activeKey]);
 
+  // Only the app's internal DaemonClient exposes clearAgentAttention. Acknowledge
+  // the events present at focus time, never every update to the active workspace.
+  const unread = useWorkspaces({ where: canReview, groupBy: workspaceEvent });
+  const agents = useAgents(agentAttention);
+  const [reviewed, setReviewed] = useState<Reviews>(new Map());
+  const visible = useSyncExternalStore(subscribeFocus, appFocused);
+  // An active ref can arrive before its workspace on navigation or reconnect.
+  const [current] = useWorkspaces({ where: (w) => w.ref.key === selected });
+  const focused = visible ? current?.key : undefined;
+  const lastFocus = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const entered = focused !== lastFocus.current;
+    lastFocus.current = focused;
+    setReviewed((previous) =>
+      reviewAttention(previous, unread, agents, entered ? focused : undefined),
+    );
+  }, [focused, unread, agents]);
+
   function open(workspace: PluginWorkspaceSnapshot) {
     navigation.openWorkspace(workspace.ref);
     setOpening({ from: activeKey, target: workspace.ref.key });
+    setReviewed((previous) => reviewAttention(previous, unread, agents, workspace.ref.key));
   }
 
   // setMetadata can resolve before the collection publishes the change.
@@ -64,5 +90,5 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
     }
   }
 
-  return { selected, open, moves, perform };
+  return { selected, open, reviewed, moves, perform };
 }

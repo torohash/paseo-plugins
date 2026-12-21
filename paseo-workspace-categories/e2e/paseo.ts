@@ -17,6 +17,8 @@ interface Workspace {
 interface Paseo {
   url: string;
   workspace(id?: string): Workspace;
+  createProject(name: string, title: string): { workspaceId: string };
+  renameWorkspace(id: string, title: string): void;
   createWorktree(branch: string, background?: boolean): { workspaceId: string; cwd: string };
   settings(): {
     categories: { id: string; name: string }[];
@@ -41,6 +43,16 @@ export const test = base.extend<{ paseo: Paseo }>({
     function read(...path: string[]) {
       return JSON.parse(readFileSync(join(home, ...path), "utf8"));
     }
+    function createProject(name: string, title: string) {
+      const path = join(root, name);
+      run("git", "init", "-q", "-b", "main", path);
+      run(
+        "git", "-C", path,
+        "-c", "user.name=E2E", "-c", "user.email=e2e@example.com",
+        "commit", "--allow-empty", "-m", "Initial commit",
+      );
+      return cli("workspace", "create", "--isolation", "local", "--path", path, "--title", title);
+    }
 
     try {
       mkdirSync(home);
@@ -50,23 +62,18 @@ export const test = base.extend<{ paseo: Paseo }>({
         pluginsEnabled: true,
       };
       writeFileSync(join(home, "config.json"), JSON.stringify(config));
-      run("git", "init", "-q", "-b", "main", repo);
-      run(
-        "git", "-C", repo,
-        "-c", "user.name=E2E", "-c", "user.email=e2e@example.com",
-        "commit", "--allow-empty", "-m", "Initial commit",
-      );
-
       const daemon = cli("daemon", "start", "--timeout", "30");
       expect(daemon.home).toBe(home);
       expect(daemon.listen).toMatch(/^127\.0\.0\.1:[1-9]\d*$/);
       expect(cli("plugin", "install", plugin)).toMatchObject({ id: pluginId, status: "running" });
-      const { workspaceId } = cli(
-        "workspace", "create", "--isolation", "local", "--path", repo, "--title", "Drag me",
-      );
+      const { workspaceId } = createProject("example", "Drag me");
 
       await use({
         url: `http://${daemon.listen}/`,
+        createProject,
+        renameWorkspace(id, title) {
+          cli("workspace", "rename", id, title);
+        },
         createWorktree(branch, background = false) {
           return cli(
             "workspace", "create", "--isolation", "worktree", "--path", repo,

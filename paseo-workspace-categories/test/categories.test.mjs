@@ -7,8 +7,10 @@ import {
   deleteCategory,
   layoutSettings,
   categoryIndex,
+  orderedRows,
   projectQuery,
   relativeTime,
+  saveOrder,
   toggleCollapsed,
 } from "../client/model.ts";
 
@@ -18,7 +20,7 @@ test("new installations start with no categories and all sections expanded", () 
     projectCategories: {},
     uncategorizedName: "未分類",
   });
-  assert.deepEqual(layoutSettings.schema.parse({}), { collapsed: [] });
+  assert.deepEqual(layoutSettings.schema.parse({}), { collapsed: [], order: {} });
 });
 
 test("existing host settings keep assignments and gain the default 未分類 name", () => {
@@ -133,6 +135,54 @@ test("reopening a category preserves each project's independent collapse state",
   assert.equal(collapsed.includes(collapseKey("b", "host:p")), false);
   assert.deepEqual(toggleCollapsed(collapsed, category), [project]);
   assert.deepEqual(toggleCollapsed([project], project), []);
+});
+
+test("a device with saved folds but no order keeps the default project order", () => {
+  const collapsed = [collapseKey("a", "host:p")];
+  const layout = layoutSettings.schema.parse({ collapsed });
+  const projects = [{ key: "host:p" }, { key: "host:q" }];
+  assert.deepEqual(
+    [layout.collapsed, orderedRows(projects, layout.order["projects:a"])],
+    [collapsed, projects],
+  );
+});
+
+test("saving two scoped orders retains folds and both sequences after reload", () => {
+  const collapsed = [collapseKey("a")];
+  const initial = layoutSettings.schema.parse({ collapsed });
+  const projects = saveOrder(initial, "projects:", ["host:q", "host:p"]);
+  const layout = saveOrder(projects, "workspaces:host:p", ["host:w", "host:v"]);
+  assert.deepEqual(layoutSettings.schema.parse(JSON.parse(JSON.stringify(layout))), {
+    collapsed,
+    order: { "projects:": ["host:q", "host:p"], "workspaces:host:p": ["host:w", "host:v"] },
+  });
+});
+
+test("a project moved into an ordered category keeps the other projects' relative order", () => {
+  const projects = ["a", "b", "c"].map((key) => ({ key }));
+  assert.deepEqual(
+    orderedRows(projects, ["c", "a"]).map((p) => p.key),
+    ["c", "b", "a"],
+  );
+});
+
+test("a new pin leads reordered rows, ignoring stale or duplicated keys", () => {
+  const rows = ["pin", "first:w", "second:w"].map((key) => ({ key }));
+  const order = ["second:w", "archived", "second:w", "first:w"];
+  assert.deepEqual(
+    orderedRows(rows, order).map((w) => w.key),
+    ["pin", "second:w", "first:w"],
+  );
+});
+
+test("sorting one project's visible rows keeps the order of overrides in a different category", () => {
+  const scope = "workspaces:host:p";
+  const layout = layoutSettings.schema.parse({ order: { [scope]: ["d", "a", "c", "b"] } });
+  const { order } = saveOrder(layout, scope, ["b", "a"]);
+  assert.deepEqual(orderedRows([{ key: "c" }, { key: "d" }], order[scope]), [
+    { key: "d" },
+    { key: "c" },
+  ]);
 });
 
 for (const [minutes, label] of [

@@ -37,12 +37,24 @@ async function addCategory(page: Page, name: string) {
   await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
 }
 
-async function dragOver(page: Page, source: Locator, category: Locator, steps = 12) {
+async function dragOver(page: Page, source: Locator, target: Locator, steps = 12) {
   const start = await center(source);
-  const end = await center(category);
+  const end = await center(target);
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
   await page.mouse.move(end.x, end.y, { steps });
+}
+
+async function expectDragging(row: Locator) {
+  const moving = row.locator("xpath=ancestor::*[contains(@style, 'z-index: 1000')][1]");
+  await expect(moving).toHaveCSS("opacity", "0.9");
+  await expect(moving).toHaveCSS("transform", /^matrix\(1\.02, 0, 0, 1\.02,/);
+}
+
+async function expectAbove(first: Locator, second: Locator) {
+  await expect
+    .poll(async () => (await center(second)).y - (await center(first)).y)
+    .toBeGreaterThan(0);
 }
 
 async function dragToHeader(page: Page, source: Locator, category: Locator, steps?: number) {
@@ -111,7 +123,7 @@ test("a drag follows the header when a workspace is added above it", async ({ pa
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
   await page.mouse.move(start.x, start.y + 10);
-  await expect(row).toHaveCSS("opacity", "0.5");
+  await expectDragging(row);
 
   paseo.createWorktree("incoming");
   await expect(button("incoming")).toBeVisible();
@@ -143,7 +155,7 @@ test("releasing before the next drag frame uses the header under the mouse", asy
   await session.send("Input.dispatchMouseEvent", {
     type: "mouseMoved", buttons: 1, x: end.x, y: end.y + 24,
   });
-  await expect(project).toHaveCSS("opacity", "0.5");
+  await expectDragging(project);
   await expect(review.locator("..")).toHaveCSS("background-color", transparent);
   await session.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", ...end });
   await expect(review.locator("../..").locator(project)).toHaveAttribute("aria-expanded", "true");
@@ -222,6 +234,124 @@ test("mouse drags move a project, override a workspace and clear both assignment
   await expect(row).toHaveAttribute("aria-selected", "true");
 });
 
+test("workspace follows the pointer, shifts siblings and retains its order across moves and reloads", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createWorktree("newer");
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  const older = button("Drag me");
+  const newer = button("newer");
+  const start = await center(older);
+  const end = await center(newer);
+  expect(start.y).toBeGreaterThan(end.y);
+  await dragOver(page, older, newer);
+  await expectDragging(older);
+  await expect(newer.locator("../../..")).toHaveCSS("transition-property", "transform");
+  await expect.poll(async () => (await center(older)).y).toBeCloseTo(end.y, 0);
+  await expect.poll(async () => (await center(newer)).y).toBeCloseTo(start.y, 0);
+  await page.mouse.up();
+  await expectAbove(older, newer);
+  await expect(older).toHaveAttribute("aria-selected", "false");
+  expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+  await button("example").click();
+  await expect(older).toHaveCount(0);
+  await page.reload();
+  await expect(button("example")).toHaveAttribute("aria-expanded", "false");
+  await button("example").click();
+  await expectAbove(older, newer);
+  await dragToHeader(page, button("example"), button("Review"));
+  await expect(button("Review").locator("../..").locator(older)).toBeVisible();
+  await expectAbove(older, newer);
+  await dragOver(page, older, newer, 1);
+  await page.mouse.up();
+  await expectAbove(newer, older);
+  await page.reload();
+  await expectAbove(newer, older);
+});
+
+test("dropping into the gap between two rows inserts there without changing category", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createWorktree("middle");
+  paseo.createWorktree("top");
+  const button = await openSidebar(page, paseo.url);
+  const row = button("Drag me");
+  const start = await center(row);
+  const first = await center(button("top"));
+  const second = await center(button("middle"));
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(first.x, (first.y + second.y) / 2, { steps: 8 });
+  await expectDragging(row);
+  await page.mouse.up();
+  await page.reload();
+  await expectAbove(button("top"), row);
+  await expectAbove(row, button("middle"));
+  expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+});
+
+test("project sorting moves the whole block and keeps separate orders in 未分類 and a category", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createProject("alpha", "Other");
+  const button = await openSidebar(page, paseo.url);
+  const alpha = button("alpha");
+  const example = button("example");
+  await addCategory(page, "Work");
+  const work = button("Work");
+  const first = await center(alpha);
+  const last = await center(example);
+  await dragOver(page, example, alpha);
+  await expectDragging(example);
+  await expect.poll(async () => (await center(example)).y).toBeCloseTo(first.y, 0);
+  await expect.poll(async () => (await center(alpha)).y).toBeCloseTo(last.y, 0);
+  await expectAbove(button("Drag me"), alpha);
+  await page.mouse.up();
+  await page.reload();
+  await expectAbove(example, alpha);
+  await dragToHeader(page, alpha, work);
+  await dragToHeader(page, example, work);
+  await expectAbove(alpha, example);
+  await dragOver(page, alpha, example);
+  await page.mouse.up();
+  await expectAbove(example, alpha);
+  await page.reload();
+  await expectAbove(button("Drag me"), alpha);
+  const [category] = paseo.settings().categories;
+  expect(Object.values(paseo.settings().projectCategories)).toEqual([category.id, category.id]);
+});
+
+test("workspace drops outside their project cancel and a header takes priority over reordering", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createProject("alpha", "Other");
+  paseo.createWorktree("newer");
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  const row = button("Drag me");
+  await dragOver(page, row, button("Other"));
+  await page.mouse.up();
+  await expectAbove(button("newer"), row);
+  expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+  await dragOver(page, row, button("newer"));
+  const header = button("Review");
+  const point = await center(header);
+  await page.mouse.move(point.x, point.y);
+  await expect(header.locator("..")).not.toHaveCSS("background-color", transparent);
+  await expectDragging(row);
+  await expect.poll(async () => (await center(row)).y).toBeCloseTo(point.y, 0);
+  await page.mouse.up();
+  await expect(header.locator("../..").locator(row)).toBeVisible();
+  await expect
+    .poll(() => paseo.workspace().metadata.workspaceCategory)
+    .toBe(paseo.settings().categories[0].id);
+});
+
 test("organize and archive a workspace in the categories sidebar", async ({ page, paseo }) => {
   const button = await openSidebar(page, paseo.url);
   const row = button("Drag me");
@@ -287,7 +417,11 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
 test.describe("touch sidebar", () => {
   test.use({ hasTouch: true, colorScheme: "dark" });
 
-  test("touch drags move a project and workspace into a category that can be renamed and deleted", async ({ page, paseo }) => {
+  test("touch drags reorder workspaces and move a project and workspace into a category", async ({
+    page,
+    paseo,
+  }) => {
+    paseo.createWorktree("touch-order");
     const button = await openSidebar(page, paseo.url);
     const categoryName = page.getByRole("textbox", { name: "カテゴリ名" });
     const row = button("Drag me");
@@ -301,19 +435,28 @@ test.describe("touch sidebar", () => {
     await button("Open menu").tap();
     await row.tap({ trial: true });
     const session = await page.context().newCDPSession(page);
-    async function drag(source: Locator, target: Locator) {
+    async function holdAndMove(source: Locator, target: Locator) {
       await session.send("Input.dispatchTouchEvent", {
         type: "touchStart",
         touchPoints: [await center(source)],
       });
-      await expect(source).toHaveCSS("opacity", "0.5");
+      await expectDragging(source);
       await session.send("Input.dispatchTouchEvent", {
         type: "touchMove",
         touchPoints: [await center(target)],
       });
-      await expect(target.locator("..")).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+    }
+    async function drag(source: Locator, target: Locator) {
+      await holdAndMove(source, target);
+      await expect(target.locator("..")).not.toHaveCSS("background-color", transparent);
       await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     }
+    const sibling = button("touch-order");
+    const start = await center(row);
+    await holdAndMove(row, sibling);
+    await expect.poll(async () => (await center(sibling)).y).toBeCloseTo(start.y, 0);
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expectAbove(row, sibling);
     await drag(button("example"), button("Changes"));
     await expect(button("Changes").locator("../..").locator(row)).toBeVisible();
     await drag(row, button("Changes"));
@@ -329,6 +472,7 @@ test.describe("touch sidebar", () => {
     await button("Renamedを削除").tap();
     await button("削除").tap();
     await expect(button("未分類").locator("../..").locator(row)).toBeVisible();
+    await expectAbove(row, sibling);
     expect(paseo.settings().projectCategories).toEqual({});
   });
 
@@ -404,28 +548,118 @@ test("an ordinary archive error leaves the menu available for retry", async ({ p
   await expect.poll(() => paseo.workspace().archivedAt).toBeTruthy();
 });
 
-test("selection preserves the host's attention indicator", async ({ page, paseo }) => {
-  const { workspaceId } = paseo.createWorktree("watch");
+test("opening clears attention in the row and badge until the next event, even while selected", async ({
+  page,
+  paseo,
+}) => {
+  const { workspaceId, cwd } = paseo.createWorktree("watch");
+  let statusEnteredAt = "2026-01-01T00:00:00.000Z";
+  let status = "attention";
+  let finishChild: () => void;
   await page.routeWebSocket("**/*", (socket) => {
     const server = socket.connectToServer();
     server.onMessage((data) => {
+      if (typeof data === "string" && data.includes("fetch_agents_response")) {
+        const { subscriptionId, sync } = JSON.parse(data).message.payload;
+        const time = "2026-01-01T00:00:30.000Z";
+        const agent = {
+          id: "child",
+          workspaceId,
+          cwd,
+          provider: "codex",
+          status: "idle",
+          title: "Child",
+          model: null,
+          currentModeId: null,
+          availableModes: [],
+          pendingPermissions: [],
+          createdAt: time,
+          updatedAt: time,
+          lastUserMessageAt: null,
+          persistence: null,
+          labels: { "paseo.parent-agent-id": "parent" },
+          capabilities: {
+            supportsStreaming: true,
+            supportsSessionPersistence: true,
+            supportsDynamicModes: false,
+            supportsMcpServers: true,
+            supportsReasoningStream: true,
+            supportsToolInvocations: true,
+          },
+          requiresAttention: true,
+          attentionReason: "finished",
+          attentionTimestamp: time,
+        };
+        finishChild = () =>
+          socket.send(
+            JSON.stringify({
+              type: "session",
+              message: {
+                type: "agent_update",
+                payload: {
+                  kind: "upsert",
+                  agent,
+                  subscriptionId,
+                  generation: sync.generation,
+                  seq: sync.headSeq + 1,
+                },
+              },
+            }),
+          );
+      }
       if (typeof data !== "string" || !data.includes("workspaceKind")) {
         socket.send(data);
         return;
       }
-      // Keep reporting attention while the workspace is open, as with an active subagent.
+      // Keep reporting attention after navigation. A rename publishes a real
+      // workspace update through the same subscription with the next status.
       const response = JSON.parse(data, (_, value) =>
-        value?.workspaceKind && value.id === workspaceId ? { ...value, status: "attention" } : value,
+        value?.workspaceKind && value.id === workspaceId
+          ? { ...value, status, statusEnteredAt }
+          : value,
       );
       socket.send(JSON.stringify(response));
     });
   });
   const button = await openSidebar(page, paseo.url);
   const row = page.getByRole("button", { name: /^watch、/ });
-  await expect(row).toBeVisible();
+  const green =
+    '[style*="background-color: rgb(41, 159, 81)"], [style*="background-color: rgb(53, 194, 100)"]';
+  await expect(row.locator(green)).toBeVisible();
   await row.click();
-  await expect(row).toHaveAttribute("aria-selected", "true");
+  await expect(button("watch")).toHaveAttribute("aria-selected", "true");
+  await expect(button("watch").locator(green)).toHaveCount(0);
   await button("example").click();
   await expect(button("example")).toHaveAttribute("aria-expanded", "false");
-  await expect(row).toBeVisible();
+  await expect(button("example").locator(green)).toHaveCount(0);
+  paseo.renameWorkspace(workspaceId, "renamed");
+  await expect(button("renamed")).toHaveAttribute("aria-selected", "true");
+
+  // The aggregate workspace event is identical when a second agent finishes.
+  finishChild!();
+  const child = page.getByRole("button", { name: /^renamed、/ });
+  await expect(child.locator(green)).toBeVisible();
+  await child.click();
+  await expect(button("renamed")).toBeVisible();
+
+  statusEnteredAt = "2026-01-01T00:01:00.000Z";
+  paseo.renameWorkspace(workspaceId, "next");
+  const next = page.getByRole("button", { name: /^next、/ });
+  await expect(next).toHaveAttribute("aria-selected", "true");
+  await expect(next.locator(green)).toBeVisible();
+  await expect(button("example").locator(green)).toBeVisible();
+  await next.click();
+  await expect(button("next")).toBeVisible();
+  await expect(button("example").locator(green)).toHaveCount(0);
+  status = "failed";
+  paseo.renameWorkspace(workspaceId, "error");
+  const failed = page.getByRole("button", { name: /^error、/ });
+  await expect(failed).toBeVisible();
+  await failed.click();
+  await expect(button("error")).toBeVisible();
+  status = "needs_input";
+  paseo.renameWorkspace(workspaceId, "permission");
+  const permission = page.getByRole("button", { name: /^permission、/ });
+  await permission.click();
+  await expect(permission).toHaveAttribute("aria-selected", "true");
 });
