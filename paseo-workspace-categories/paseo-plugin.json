@@ -1,0 +1,8 @@
+{
+  "id": "paseo-workspace-categories",
+  "name": "Workspace Categories",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.1"
+  }
+}
