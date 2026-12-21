@@ -1,8 +1,0 @@
-{
-  "id": "paseo-fireworks-usage",
-  "name": "Fireworks Nexus Usage",
-  "media": [],
-  "requirements": {
-    "paseo": ">=0.22.1"
-  }
-}
