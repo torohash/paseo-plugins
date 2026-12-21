@@ -105,6 +105,8 @@ function WorkspaceRow({
     started: false,
     active: null,
   });
+  const web = tree.view.layout.platform === "web";
+  const touch = tree.metrics.touch || hasCoarsePointer();
   const panResponder = useMemo(() => {
     const clear = () => {
       if (dragRef.current.active) dragRef.current.active.highlight(false);
@@ -118,17 +120,19 @@ function WorkspaceRow({
       }
     };
     return PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponder: (_, gesture) =>
-        treeRef.current.view.layout.platform === "web" &&
-        !dragRef.current.started &&
-        Math.hypot(gesture.dx, gesture.dy) >= 6,
+      onStartShouldSetPanResponder: () => treeRef.current.view.layout.platform === "web" && !touch,
+      onMoveShouldSetPanResponder: () => false,
       onPanResponderGrant: () => {
-        suppressPress.current = true;
-        dragRef.current.started = true;
-        treeRef.current.setDrag({ reference, from: categoryId });
+        dragRef.current.started = false;
+        dragRef.current.active = null;
       },
       onPanResponderMove: (event, gesture) => {
+        if (!dragRef.current.started) {
+          if (Math.hypot(gesture.dx, gesture.dy) < 6) return;
+          dragRef.current.started = true;
+          suppressPress.current = true;
+          treeRef.current.setDrag({ reference, from: categoryId });
+        }
         const x = event.nativeEvent.pageX ?? gesture.moveX;
         const y = event.nativeEvent.pageY ?? gesture.moveY;
         const hit = hitTestDropTarget(x, y);
@@ -139,6 +143,11 @@ function WorkspaceRow({
         }
       },
       onPanResponderRelease: (event, gesture) => {
+        const started = dragRef.current.started;
+        if (!started) {
+          if (workspace) treeRef.current.open(workspace);
+          return;
+        }
         const x = event.nativeEvent.pageX ?? gesture.moveX;
         const y = event.nativeEvent.pageY ?? gesture.moveY;
         const hit = hitTestDropTarget(x, y);
@@ -148,7 +157,7 @@ function WorkspaceRow({
       onPanResponderTerminate: finish,
       onPanResponderTerminationRequest: () => false,
     });
-  }, [reference, categoryId]);
+  }, [reference, categoryId, workspace, touch]);
   if (!workspace) return null;
   const { colors, metrics } = tree;
   const title = workspace.title ?? workspace.name;
@@ -156,82 +165,103 @@ function WorkspaceRow({
   const label = indicator !== "done" && workspace.indicatorLabel;
   const time = workspace.statusEnteredAt;
   const selected = tree.selected === reference.key;
-  const showArchive = hovered && !metrics.touch && !hasCoarsePointer();
+  const showArchive = hovered && !touch;
   const hostLabel = tree.hostLabel(reference.hostId);
   const target = workspaceTarget(title, hostLabel);
+  const usePressable = !web || touch;
+  const rowStyle = (pressed = false) => ({
+    ...row,
+    minHeight: metrics.rowHeight,
+    paddingVertical: metrics.rowPadding,
+    paddingTop: metrics.rowPadding,
+    paddingBottom: metrics.rowPadding,
+    paddingRight: metrics.actionSize * (showArchive ? 2 : 1) + 8,
+    backgroundColor: selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
+  });
+  const content = (
+    <>
+      <View style={[centered, { width: metrics.icon, height: metrics.titleLine }]}>
+        <Status indicator={indicator} colors={colors} />
+      </View>
+      <View style={[horizontal, { flex: 1, minWidth: 0, gap: 8 }]}>
+        {workspace.pinnedAt && <Icon name="Pin" size={14} color={colors.foregroundMuted} />}
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.foreground,
+              fontSize: tree.view.theme.fontSize?.base ?? 14,
+              lineHeight: metrics.titleLine,
+              fontWeight: "400",
+              opacity: hovered ? 1 : 0.76,
+            }}
+          >
+            {title}
+          </Text>
+          {hostLabel && (
+            <Text
+              numberOfLines={1}
+              style={{
+                color: colors.foregroundMuted,
+                fontSize: tree.view.theme.fontSize?.sm ?? 12,
+                lineHeight: metrics.textLine,
+              }}
+            >
+              {hostLabel}
+            </Text>
+          )}
+        </View>
+        {time && !hovered && <Timestamp key={time} date={time} tree={tree} />}
+      </View>
+    </>
+  );
   return (
     <View
-      {...panResponder.panHandlers}
       onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
       onPointerLeave={() => setHovered(false)}
       style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
     >
-      <Pressable
-        aria-selected={selected}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
-        hitSlop={{ top: 1, bottom: 1 }}
-        style={({ pressed }) => ({
-          ...row,
-          minHeight: metrics.rowHeight,
-          paddingVertical: metrics.rowPadding,
-          paddingRight: metrics.actionSize * (showArchive ? 2 : 1) + 8,
-          backgroundColor:
-            selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
-        })}
-        accessibilityLabel={label ? `${target}、${label}` : target}
-        accessibilityHint="ドラッグまたは長押しでカテゴリを移動"
-        onPointerDown={() => {
-          suppressPress.current = false;
-          dragRef.current.started = false;
-        }}
-        onPress={() => {
-          if (!suppressPress.current) tree.open(workspace);
-        }}
-        onLongPress={() => {
-          if (suppressPress.current) return;
-          suppressPress.current = tree.view.layout.platform === "web";
-          tree.showMenu({ reference, kind: "move" });
-        }}
-        onTouchEnd={(event) => {
-          // A browser can send the release click to the newly opened dialog.
-          if (suppressPress.current) event.preventDefault();
-        }}
-      >
-        <View style={[centered, { width: metrics.icon, height: metrics.titleLine }]}>
-          <Status indicator={indicator} colors={colors} />
+      {!usePressable ? (
+        <View
+          {...panResponder.panHandlers}
+          aria-selected={selected}
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          accessibilityLabel={label ? `${target}、${label}` : target}
+          accessibilityHint="ドラッグでカテゴリを移動"
+          style={rowStyle()}
+        >
+          {content}
         </View>
-        <View style={[horizontal, { flex: 1, minWidth: 0, gap: 8 }]}>
-          {workspace.pinnedAt && <Icon name="Pin" size={14} color={colors.foregroundMuted} />}
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: colors.foreground,
-                fontSize: tree.view.theme.fontSize?.base ?? 14,
-                lineHeight: metrics.titleLine,
-                fontWeight: "400",
-                opacity: hovered ? 1 : 0.76,
-              }}
-            >
-              {title}
-            </Text>
-            {hostLabel && (
-              <Text
-                numberOfLines={1}
-                style={{
-                  color: colors.foregroundMuted,
-                  fontSize: tree.view.theme.fontSize?.sm ?? 12,
-                  lineHeight: metrics.textLine,
-                }}
-              >
-                {hostLabel}
-              </Text>
-            )}
-          </View>
-          {time && !hovered && <Timestamp key={time} date={time} tree={tree} />}
-        </View>
-      </Pressable>
+      ) : (
+        <Pressable
+          aria-selected={selected}
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          hitSlop={{ top: 1, bottom: 1 }}
+          style={({ pressed }) => rowStyle(pressed)}
+          accessibilityLabel={label ? `${target}、${label}` : target}
+          accessibilityHint="長押しでカテゴリを移動"
+          onPointerDown={() => {
+            suppressPress.current = false;
+          }}
+          onPress={() => {
+            if (!suppressPress.current) tree.open(workspace);
+          }}
+          onLongPress={() => {
+            suppressPress.current = true;
+            tree.showMenu({ reference, kind: "move" });
+          }}
+          onTouchEnd={(event) => {
+            if (suppressPress.current) {
+              event.preventDefault();
+              suppressPress.current = false;
+            }
+          }}
+        >
+          {content}
+        </Pressable>
+      )}
       <View style={[horizontal, { position: "absolute", right: 2 }]}>
         {showArchive && (
           <Action
