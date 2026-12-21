@@ -82,7 +82,8 @@ export function projectQuery(
     orderBy(a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) {
       return (
         Number(!!b.pinnedAt) - Number(!!a.pinnedAt) ||
-        (b.statusEnteredAt ?? "").localeCompare(a.statusEnteredAt ?? "")
+        (b.createdAt ?? "").localeCompare(a.createdAt ?? "") ||
+        a.ref.key.localeCompare(b.ref.key)
       );
     },
   };

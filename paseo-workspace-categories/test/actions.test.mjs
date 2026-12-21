@@ -66,11 +66,12 @@ test("archiving workspaces disappear even during a category move", () => {
   assert.equal(projectQuery("a", new Set(["a"]), moves).where(item), false);
 });
 
-test("pinned rows come first, then recent activity, then missing timestamps", () => {
-  const pinned = { pinnedAt: "2026-01-01", statusEnteredAt: null };
-  const older = { statusEnteredAt: "2026-01-02" };
-  const newer = { statusEnteredAt: "2026-01-03" };
-  const idle = { statusEnteredAt: null };
+test("pinned rows come first, then newest created, then missing timestamps", () => {
+  const ref = (key) => ({ key });
+  const pinned = { ref: ref("pinned"), pinnedAt: "2026-01-01", createdAt: "2026-01-01" };
+  const older = { ref: ref("older"), createdAt: "2026-01-02" };
+  const newer = { ref: ref("newer"), createdAt: "2026-01-03" };
+  const idle = { ref: ref("idle"), createdAt: null };
   const { orderBy } = projectQuery(null, new Set());
   assert.deepEqual([idle, older, newer, pinned].sort(orderBy), [pinned, newer, older, idle]);
 });
