@@ -1,6 +1,13 @@
 import { useState } from "react";
 import { Pressable, Text } from "react-native";
-import { workspaceCategory, workspaceTarget, type Moves, type WorkspaceAction } from "./model";
+import {
+  deleteCategory,
+  workspaceCategory,
+  workspaceTarget,
+  type CategoryIndex,
+  type Moves,
+  type WorkspaceAction,
+} from "./model";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useWorkspace, type SettingsState, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
@@ -143,9 +150,10 @@ export function CategoryDialog({
         uncategorizedName = name;
       }
     } else {
-      categories = categories.filter((c) => c.id !== edit.category.id);
+      if (await settings.save(deleteCategory(values, edit.category.id), revision)) close();
+      return;
     }
-    if (await settings.save({ categories, uncategorizedName }, revision)) close();
+    if (await settings.save({ ...values, categories, uncategorizedName }, revision)) close();
   }
   return (
     <EditDialog
@@ -156,7 +164,7 @@ export function CategoryDialog({
       confirmation={
         edit.kind === "delete"
           ? {
-              message: `「${edit.category.name}」を削除しますか？ 所属するワークスペースは「${values.uncategorizedName}」に移ります。`,
+              message: `「${edit.category.name}」を削除しますか？ 所属するプロジェクトは「${values.uncategorizedName}」に戻り、個別指定のワークスペースはプロジェクトの分類に従います。`,
               button: "削除",
             }
           : undefined
@@ -178,6 +186,7 @@ export function WorkspaceDialog({
   menu,
   hostLabel,
   archive,
+  index,
   categories,
   uncategorizedName,
   moves,
@@ -187,6 +196,7 @@ export function WorkspaceDialog({
   menu: WorkspaceMenu;
   hostLabel: string | null;
   archive: (ref: WorkspaceRef, force?: boolean) => Promise<void>;
+  index: CategoryIndex;
   categories: Category[];
   uncategorizedName: string;
   moves: Moves;
@@ -247,41 +257,20 @@ export function WorkspaceDialog({
     );
   }
 
-  const { colors, fontSize } = theme;
-  const text = { color: colors.foreground, fontSize: fontSize?.base ?? 14 };
-  const pinned = !!workspace?.pinnedAt;
-  const moving = kind === "move";
-  const ids = new Set(categories.map((category) => category.id));
-  const current = workspace && workspaceCategory(workspace, ids, moves);
-
-  function option(
-    title: string,
-    onPress: () => void,
-    item: { icon: string } | { id: string | null },
-  ) {
-    const selected = "id" in item ? current === item.id : undefined;
+  const dialog = { theme, target, pending, error, close };
+  if (workspace && kind === "move") {
     return (
-      <Pressable
-        key={"id" in item ? (item.id ?? "") : title}
-        accessibilityRole="button"
-        accessibilityLabel={title}
-        accessibilityState={{ selected }}
-        aria-selected={selected}
-        disabled={pending}
-        onPress={onPress}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          padding: 12,
-          gap: 10,
-          borderRadius: 8,
-          backgroundColor: pressed || selected ? colors.surface2 : undefined,
-        })}
-      >
-        {"icon" in item && <Icon name={item.icon} color={colors.foregroundMuted} size={16} />}
-        <Text style={{ ...text, flex: 1 }}>{title}</Text>
-        {selected && <Icon name="Check" color={colors.accent} size={16} />}
-      </Pressable>
+      <MoveDialog
+        {...dialog}
+        categories={categories}
+        current={workspaceCategory(workspace, index, moves)}
+        resetLabel={
+          index.projectCategory(workspace.project)
+            ? "プロジェクトのカテゴリに戻す"
+            : `${uncategorizedName}にする`
+        }
+        move={(id) => run({ kind: "move", id })}
+      />
     );
   }
 
@@ -290,42 +279,118 @@ export function WorkspaceDialog({
     setKind(next);
   }
 
+  const pinned = !!workspace?.pinnedAt;
+  return (
+    <OptionsDialog
+      {...dialog}
+      title="ワークスペースの操作"
+      options={
+        workspace
+          ? [
+              { title: "カテゴリへ移動", icon: "FolderInput", onPress: () => show("move") },
+              { title: "名前を変更", icon: "Pencil", onPress: () => show("rename") },
+              {
+                title: pinned ? "ピン留めを解除" : "ピン留め",
+                icon: pinned ? "PinOff" : "Pin",
+                onPress: () => run({ kind: "pin", pinned: !pinned }),
+              },
+              { title: "アーカイブ", icon: "Archive", onPress: () => archive(reference) },
+            ]
+          : []
+      }
+    />
+  );
+}
+
+type OptionsProps = DialogProps & { target: string; pending: boolean; error: string | null };
+
+export function MoveDialog({
+  categories,
+  current,
+  resetLabel,
+  move,
+  ...dialog
+}: OptionsProps & {
+  categories: Category[];
+  current: string | null;
+  resetLabel: string;
+  move: (id: string | null) => void;
+}) {
+  return (
+    <OptionsDialog
+      {...dialog}
+      title="移動先カテゴリ"
+      options={[...categories, null].map((category) => {
+        const id = category?.id ?? null;
+        return {
+          key: id ?? "",
+          title: category?.name ?? resetLabel,
+          selected: current === id,
+          onPress: () => move(id),
+        };
+      })}
+    />
+  );
+}
+
+function OptionsDialog({
+  theme,
+  title,
+  target,
+  pending,
+  error,
+  close,
+  options,
+}: OptionsProps & {
+  title: string;
+  options: {
+    key?: string;
+    title: string;
+    icon?: string;
+    selected?: boolean;
+    onPress: () => void;
+  }[];
+}) {
+  const { colors, fontSize } = theme;
+  const text = { color: colors.foreground, fontSize: fontSize?.base ?? 14 };
   return (
     <Modal
       open
-      title={moving ? "移動先カテゴリ" : "ワークスペースの操作"}
+      title={title}
       onOpenChange={(open) => {
         if (!open && !pending) close();
       }}
     >
       <Modal.Content contentContainerStyle={{ padding: 16, gap: 4 }}>
-        <Text style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>
-          {target}
-        </Text>
+        <Text style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>{target}</Text>
         {error && (
           <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
             {error}
           </Text>
         )}
-        {workspace &&
-          (moving ? (
-            [...categories, null].map((category) => {
-              const id = category?.id ?? null;
-              const title = category?.name ?? `${uncategorizedName}にする`;
-              return option(title, () => run({ kind: "move", id }), { id });
-            })
-          ) : (
-            <>
-              {option("カテゴリへ移動", () => show("move"), { icon: "FolderInput" })}
-              {option("名前を変更", () => show("rename"), { icon: "Pencil" })}
-              {option(
-                pinned ? "ピン留めを解除" : "ピン留め",
-                () => run({ kind: "pin", pinned: !pinned }),
-                { icon: pinned ? "PinOff" : "Pin" },
-              )}
-              {option("アーカイブ", () => archive(reference), { icon: "Archive" })}
-            </>
-          ))}
+        {options.map(({ key, title, icon, selected, onPress }) => (
+          <Pressable
+            key={key ?? title}
+            accessibilityRole="button"
+            accessibilityLabel={title}
+            accessibilityState={{ selected }}
+            aria-selected={selected}
+            disabled={pending}
+            onPress={onPress}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              padding: 12,
+              gap: 10,
+              borderRadius: 8,
+              backgroundColor: pressed || selected ? colors.surface2 : undefined,
+            })}
+          >
+            {icon && <Icon name={icon} color={colors.foregroundMuted} size={16} />}
+            <Text style={{ ...text, flex: 1 }}>{title}</Text>
+            {selected && <Icon name="Check" color={colors.accent} size={16} />}
+          </Pressable>
+        ))}
       </Modal.Content>
     </Modal>
   );

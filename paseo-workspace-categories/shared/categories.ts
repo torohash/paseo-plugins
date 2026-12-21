@@ -10,6 +10,9 @@ export const categorySettings = defineSettings({
   version: 1,
   schema: z.object({
     categories: z.array(category).default([]),
+    projectCategories: z.record(z.string(), category.shape.id).default({}),
     uncategorizedName: category.shape.name.default("未分類"),
   }),
 });
+
+export type CategoryValues = z.infer<typeof categorySettings.schema>;

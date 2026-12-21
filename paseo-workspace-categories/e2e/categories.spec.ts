@@ -28,6 +28,73 @@ async function openSidebar(page: Page, url: string) {
   return button;
 }
 
+async function dragToHeader(page: Page, source: Locator, category: Locator) {
+  const header = category.locator("..");
+  const transparent = "rgba(0, 0, 0, 0)";
+  await expect(header).toHaveCSS("background-color", transparent);
+  const start = await center(source);
+  const end = await center(category);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 12 });
+  await expect(header).not.toHaveCSS("background-color", transparent);
+  await page.mouse.up();
+  await expect(header).toHaveCSS("background-color", transparent);
+}
+
+test("mouse drags move a project, override a workspace and clear both assignments", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  const section = (name: string) => button(name).locator("../..");
+  const project = button("example");
+  const row = button("Drag me");
+  const before = page.url();
+  for (const name of ["Development", "Review"]) {
+    await button("カテゴリを追加").click();
+    await page.getByRole("textbox", { name: "カテゴリ名" }).fill(name);
+    await button("保存").click();
+    await expect(button(name)).toBeVisible();
+  }
+  const [development, review] = paseo.settings().categories;
+  await dragToHeader(page, project, button("Development"));
+  await expect(section("Development").locator(project)).toHaveAttribute("aria-expanded", "true");
+  await expect(section("Development").locator(row)).toBeVisible();
+  await expect(section("未分類").locator(project)).toHaveCount(0);
+  const assignments = () => paseo.settings().projectCategories;
+  await expect.poll(() => Object.values(assignments())).toEqual([development.id]);
+  expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+
+  await dragToHeader(page, row, button("Review"));
+  await expect(section("Review").locator(row)).toBeVisible();
+  await expect(section("Development")).toContainText("新規ワークスペース");
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(review.id);
+  await expect(row).toHaveAttribute("aria-selected", "false");
+  await expect(page).toHaveURL(before);
+
+  await button("Drag meの操作").click();
+  await button("カテゴリへ移動").click();
+  const dialog = page.getByRole("dialog");
+  const current = dialog.getByRole("button", { name: "Review" });
+  await expect(current).toHaveAttribute("aria-selected", "true");
+  await expect(button("プロジェクトのカテゴリに戻す")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  await dragToHeader(page, row, button("未分類"));
+  await expect(section("Development").locator(row)).toBeVisible();
+  await expect(section("Review").locator(project)).toHaveCount(0);
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+  await dragToHeader(page, project, button("未分類"));
+  await expect(section("未分類").locator(row)).toBeVisible();
+  await expect.poll(assignments).toEqual({});
+  await expect(page).toHaveURL(before);
+
+  await project.click();
+  await expect(project).toHaveAttribute("aria-expanded", "false");
+  await project.click();
+  await row.click();
+  await expect(row).toHaveAttribute("aria-selected", "true");
+});
+
 test("organize and archive a workspace in the categories sidebar", async ({ page, paseo }) => {
   const button = await openSidebar(page, paseo.url);
   const row = button("Drag me");
@@ -51,19 +118,9 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
     await expect(row).toHaveAttribute("aria-selected", "false");
     await expect(button("Workspace project")).toBeVisible();
     const before = page.url();
-    const header = category.locator("..");
-    const transparent = "rgba(0, 0, 0, 0)";
-    await expect(header).toHaveCSS("background-color", transparent);
-    const start = await center(row);
-    const end = await center(category);
-    await page.mouse.move(start.x, start.y);
-    await page.mouse.down();
-    await page.mouse.move(end.x, end.y, { steps: 12 });
-    await expect(header).not.toHaveCSS("background-color", transparent);
-    await page.mouse.up();
-    await expect(header).toHaveCSS("background-color", transparent);
+    await dragToHeader(page, row, category);
     await expect(section("Review").locator(row)).toBeVisible();
-    await expect(section("未分類")).toContainText("ワークスペースがありません");
+    await expect(section("未分類")).toContainText("新規ワークスペース");
 
     const [saved] = paseo.settings().categories;
     expect(saved.name).toBe("Review");
@@ -103,24 +160,37 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
 test.describe("touch sidebar", () => {
   test.use({ hasTouch: true, colorScheme: "dark" });
 
-  test("long press moves a workspace into a category that can be renamed and deleted", async ({ page, paseo }) => {
+  test("touch drags move a project and workspace into a category that can be renamed and deleted", async ({ page, paseo }) => {
     const button = await openSidebar(page, paseo.url);
-    const dialog = page.getByRole("dialog");
-    const categoryName = dialog.getByRole("textbox", { name: "カテゴリ名" });
+    const categoryName = page.getByRole("textbox", { name: "カテゴリ名" });
     const row = button("Drag me");
     await button("カテゴリを追加").tap();
     await categoryName.fill("Changes");
     await button("保存").tap();
     await expect(button("Changes")).toBeVisible();
+    const categoryId = paseo.settings().categories[0].id;
 
+    await page.setViewportSize({ width: 480, height: 800 });
+    await button("Open menu").tap();
+    await row.tap({ trial: true });
     const session = await page.context().newCDPSession(page);
-    await session.send("Input.dispatchTouchEvent", {
-      type: "touchStart",
-      touchPoints: [await center(row)],
-    });
-    await expect(dialog).toContainText("移動先カテゴリ");
-    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-    await dialog.getByRole("button", { name: "Changes" }).tap();
+    async function drag(source: Locator, target: Locator) {
+      await session.send("Input.dispatchTouchEvent", {
+        type: "touchStart",
+        touchPoints: [await center(source)],
+      });
+      await expect(source).toHaveCSS("opacity", "0.5");
+      await session.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [await center(target)],
+      });
+      await expect(target.locator("..")).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+      await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    }
+    await drag(button("example"), button("Changes"));
+    await expect(button("Changes").locator("../..").locator(row)).toBeVisible();
+    await drag(row, button("Changes"));
+    await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(categoryId);
     await expect(button("Changes").locator("../..").locator(row)).toBeVisible();
     await expect(row).toHaveAttribute("aria-selected", "false");
 
@@ -128,9 +198,11 @@ test.describe("touch sidebar", () => {
     await categoryName.fill("Renamed");
     await button("保存").tap();
     await expect(button("Renamed").locator("../..").locator(row)).toBeVisible();
+    expect(Object.values(paseo.settings().projectCategories)).toEqual([categoryId]);
     await button("Renamedを削除").tap();
     await button("削除").tap();
     await expect(button("未分類").locator("../..").locator(row)).toBeVisible();
+    expect(paseo.settings().projectCategories).toEqual({});
   });
 
   test("collapse keeps selection and menu archive confirms host warnings", async ({ page, paseo }) => {

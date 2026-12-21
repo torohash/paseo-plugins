@@ -18,7 +18,11 @@ interface Paseo {
   url: string;
   workspace(id?: string): Workspace;
   createWorktree(branch: string, background?: boolean): { workspaceId: string; cwd: string };
-  settings(): { categories: { id: string; name: string }[]; uncategorizedName: string };
+  settings(): {
+    categories: { id: string; name: string }[];
+    uncategorizedName: string;
+    projectCategories: Record<string, string>;
+  };
 }
 
 export const test = base.extend<{ paseo: Paseo }>({

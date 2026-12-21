@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { categorySettings } from "../shared/categories.ts";
 import {
+  assignProject,
   collapseKey,
+  deleteCategory,
   layoutSettings,
+  categoryIndex,
   projectQuery,
   relativeTime,
   toggleCollapsed,
@@ -12,6 +15,7 @@ import {
 test("new installations start with no categories and all sections expanded", () => {
   assert.deepEqual(categorySettings.schema.parse({}), {
     categories: [],
+    projectCategories: {},
     uncategorizedName: "未分類",
   });
   assert.deepEqual(layoutSettings.schema.parse({}), { collapsed: [] });
@@ -21,6 +25,7 @@ test("existing host settings keep assignments and gain the default 未分類 nam
   const categories = [{ id: "a", name: "開発" }];
   assert.deepEqual(categorySettings.schema.parse({ categories }), {
     categories,
+    projectCategories: {},
     uncategorizedName: "未分類",
   });
 });
@@ -39,7 +44,11 @@ test("blank category names cannot be saved", () => {
   assert.equal(categorySettings.schema.safeParse(values).success, false);
 });
 
-const ids = new Set(["a", "b"]);
+const categories = [
+  { id: "a", name: "開発" },
+  { id: "b", name: "確認" },
+];
+const index = categoryIndex({ categories, projectCategories: {} });
 for (const [description, metadata, expected] of [
   ["an assigned workspace appears only in its category", { workspaceCategory: "b" }, "b"],
   ["an unassigned workspace appears under 未分類", {}, null],
@@ -47,19 +56,73 @@ for (const [description, metadata, expected] of [
   ["a non-string assignment appears under 未分類", { workspaceCategory: ["a"] }, null],
 ]) {
   test(description, () => {
-    const matches = [...ids, null].filter((id) => projectQuery(id, ids).where({ metadata }));
+    const matches = [...index.ids, null].filter((id) =>
+      projectQuery(id, index).where({ metadata }),
+    );
     assert.deepEqual(matches, [expected]);
   });
 }
 
+const assigned = categoryIndex({
+  categories,
+  projectCategories: { "first:p": "a", "second:p": "b" },
+});
+for (const [description, metadata, moves, expected] of [
+  ["workspaces inherit their project's category by host and key", {}, undefined, "a"],
+  ["an individual override takes precedence", { workspaceCategory: "b" }, undefined, "b"],
+  ["a deleted override restores inheritance", { workspaceCategory: "gone" }, undefined, "a"],
+  [
+    "resetting an override previews inheritance",
+    { workspaceCategory: "b" },
+    new Map([["w", null]]),
+    "a",
+  ],
+]) {
+  test(description, () => {
+    const workspace = { ref: { key: "w" }, project: { key: "first:p" }, metadata };
+    const matches = [...assigned.ids, null].filter((id) =>
+      projectQuery(id, assigned, moves).where(workspace),
+    );
+    assert.deepEqual(matches, [expected]);
+  });
+}
+
+const values = categorySettings.schema.parse({
+  categories,
+  uncategorizedName: "Inbox",
+  projectCategories: { "first:p": "a", "first:q": "a", "second:p": "b" },
+});
+
+test("assigning a project changes only its own host key", () => {
+  assert.deepEqual(assignProject(values, "first:p", "b"), {
+    ...values,
+    projectCategories: { "first:p": "b", "first:q": "a", "second:p": "b" },
+  });
+});
+
+test("dropping a project on 未分類 removes its key", () => {
+  assert.deepEqual(assignProject(values, "first:p", null), {
+    ...values,
+    projectCategories: { "first:q": "a", "second:p": "b" },
+  });
+});
+
+test("category deletion removes all and only its project assignments", () => {
+  assert.deepEqual(deleteCategory(values, "a"), {
+    categories: [categories[1]],
+    uncategorizedName: "Inbox",
+    projectCategories: { "second:p": "b" },
+  });
+});
+
 test("projects with the same local ID on different hosts remain separate", () => {
-  const { groupBy } = projectQuery("a", ids);
+  const { groupBy } = projectQuery("a", index);
   const project = { id: "p", key: "first:p" };
   assert.notEqual(groupBy({ project }), groupBy({ project: { ...project, key: "second:p" } }));
 });
 
 test("workspaces without a project share their own group", () => {
-  const { groupBy } = projectQuery(null, ids);
+  const { groupBy } = projectQuery(null, index);
   assert.equal(groupBy({ project: null }), "no-project");
 });
 
