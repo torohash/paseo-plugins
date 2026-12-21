@@ -10,6 +10,8 @@ import {
   categoryIndex,
   orderedRows,
   orderForDrop,
+  defaultPreferences,
+  workspaceCategory,
   projectQuery,
   relativeTime,
   saveOrder,
@@ -61,7 +63,7 @@ for (const [description, metadata, expected] of [
 ]) {
   test(description, () => {
     const matches = [...index.ids, null].filter((id) =>
-      projectQuery(id, index).where({ metadata }),
+      workspaceCategory({ metadata }, index) === id,
     );
     assert.deepEqual(matches, [expected]);
   });
@@ -85,7 +87,7 @@ for (const [description, metadata, moves, expected] of [
   test(description, () => {
     const workspace = { ref: { key: "w" }, project: { key: "first:p" }, metadata };
     const matches = [...assigned.ids, null].filter((id) =>
-      projectQuery(id, assigned, moves).where(workspace),
+      workspaceCategory(workspace, assigned, moves) === id,
     );
     assert.deepEqual(matches, [expected]);
   });
@@ -120,13 +122,13 @@ test("category deletion removes all and only its project assignments", () => {
 });
 
 test("projects with the same local ID on different hosts remain separate", () => {
-  const { groupBy } = projectQuery("a", index);
+  const { groupBy } = projectQuery(defaultPreferences, new Map(), new Map());
   const project = { id: "p", key: "first:p" };
   assert.notEqual(groupBy({ project }), groupBy({ project: { ...project, key: "second:p" } }));
 });
 
 test("workspaces without a project share their own group", () => {
-  const { groupBy } = projectQuery(null, index);
+  const { groupBy } = projectQuery(defaultPreferences, new Map(), new Map());
   assert.equal(groupBy({ project: null }), "no-project");
 });
 

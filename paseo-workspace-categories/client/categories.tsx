@@ -8,15 +8,16 @@ import {
   type DragEndEvent,
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { memo, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import { useRef, useState, type ReactNode, type Ref } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   useHosts,
-  useProjects,
+  useActionHandler,
+  useActionScope,
   useSettings,
-  useWorkspace,
-  useWorkspaces,
-  type Group,
+  openExternalUrl,
+  type PluginActionScope,
+  type SettingsState,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
@@ -26,6 +27,9 @@ import { categorySettings, type Category } from "../shared/categories";
 import {
   CategoryDialog,
   MoveDialog,
+  OptionsDialog,
+  DisplayDialog,
+  ArchiveDialog,
   WorkspaceDialog,
   type Edit,
   type WorkspaceMenu,
@@ -37,31 +41,47 @@ import {
   type CategoryIndex,
   collapseKey,
   deleteCategory,
-  displayIndicator,
   type DropTarget,
-  layoutSettings,
   type Layout,
-  orderedRows,
   orderForDrop,
   projectBadge,
-  projectQuery,
-  type ProjectGroup,
   type RowData,
-  sectionProjects,
-  relativeTime,
   sidebarMetrics,
   type SortableSlot,
   toggleCollapsed,
   workspaceHostLabel,
   workspaceTarget,
 } from "./model";
-import { ProjectBadge, sidebarColors, Status } from "./status";
-import { useSidebarState } from "./use-sidebar-state";
-import { hasCoarsePointer, rowCollision, RowMouseSensor } from "./web";
+import { ProjectBadge, StatusGroupIcon, sidebarColors } from "./status";
+import {
+  type RowGroup,
+  type CategorySection,
+  type Selection,
+  selectRow,
+  normalizeFolds,
+  statusNames,
+} from "./projection";
+import { useHostDetails } from "./use-host-details";
+import { Action, WorkspaceRow } from "./workspace-row";
+import {
+  useLayout,
+  useProjection,
+  useNavigationShortcuts,
+  useSidebarState,
+} from "./use-sidebar-state";
+import {
+  type MenuAnchor,
+  hasCoarsePointer,
+  rowFocus,
+  useRowPress,
+  contextMenu,
+  rowCollision,
+  RowMouseSensor,
+} from "./web";
 
-type ProjectMenu = { kind: "project"; reference: ProjectRef; name: string };
+type ProjectMenu = { kind: "project" | "moveProject"; group: RowGroup; anchor?: MenuAnchor };
 
-type Drag = {
+export type Drag = {
   handle: { ref: Ref<View> };
   isDragging: boolean;
 };
@@ -86,7 +106,7 @@ function SortableRow({
   const { isDragging, transform, transition } = drag;
   const project = reference?.kind !== "workspace";
   const containsDrag =
-    project && drag.active?.data.current?.scope === `workspaces:${reference?.key ?? "no-project"}`;
+    project && drag.active?.data.current?.scope === `workspaces:${data.groupKey}`;
   // Only the inner view moves. The outer slot remains under the pointer even
   // as neighbouring rows slide aside, including the gap below each row.
   const style = {
@@ -118,27 +138,32 @@ function SortableRow({
   );
 }
 
-function SortableRows<T extends ProjectGroup | WorkspaceRef>({
+function SortableRows<T extends RowGroup | WorkspaceRef>({
   items,
   categoryId,
-  projectKey,
+  group,
   tree,
   children,
 }: {
   items: readonly T[];
   categoryId: string | null;
-  projectKey?: string;
+  group?: RowGroup;
   tree: Tree;
   children: (item: T, drag: Drag) => ReactNode;
 }) {
-  const scope = projectKey ? `workspaces:${projectKey}` : `projects:${categoryId ?? ""}`;
+  const projectKey = group?.key;
+  const scope = group?.scope ?? "projects:" + (categoryId ?? "");
   const gap = projectKey ? tree.metrics.itemGap : tree.metrics.groupPadding;
-  const rows = orderedRows(items, tree.order[scope]);
+  const rows = items;
   const keys = rows.map((item) => item.key);
   // The same project can appear in several categories due to overrides.
   const ids = keys.map((key) => JSON.stringify([scope, key]));
   return (
-    <SortableContext items={ids} strategy={verticalListSortingStrategy} disabled={tree.saving}>
+    <SortableContext
+      items={ids}
+      strategy={verticalListSortingStrategy}
+      disabled={tree.saving || !!tree.selection || !!tree.editing}
+    >
       {rows.map((item, i) => (
         <SortableRow
           key={item.key}
@@ -146,6 +171,10 @@ function SortableRows<T extends ProjectGroup | WorkspaceRef>({
           data={{
             reference: "ref" in item ? item.ref : item,
             categoryId,
+            groupKey: item.key,
+            projects: "ref" in item ? item.projects : undefined,
+            reorder:
+              !group || group.scope === "pins" || (!!group.ref && tree.display.sort === "manual"),
             projectKey,
             scope,
             keys,
@@ -160,21 +189,33 @@ function SortableRows<T extends ProjectGroup | WorkspaceRef>({
   );
 }
 
-interface Tree extends ReturnType<typeof useSidebarState> {
+export interface Tree extends ReturnType<typeof useSidebarState>, ReturnType<typeof useProjection> {
   view: PluginSidebarViewProps;
   colors: ReturnType<typeof sidebarColors>;
   metrics: ReturnType<typeof sidebarMetrics>;
-  order: Layout["order"];
-  collapsed: Set<string>;
-  toggle: (key: string) => Promise<boolean>;
+  toggle: (key: string) => void;
+  more: (key: string) => void;
+  touch: boolean;
+  dragged: React.RefObject<boolean>;
+  indicators: Set<string>;
+  archiving: Set<string>;
+  details: ReturnType<typeof useHostDetails>;
+  selection?: Selection;
+  select: (key: string, range: boolean) => void;
+  menuOpen: boolean;
+  menuKey?: string;
+  editing?: string;
+  editTitle: (key: string | undefined) => void;
+  reveal: (block: View) => void;
+  hints: boolean;
   saving: boolean;
   uncategorizedName: string;
   index: CategoryIndex;
   showMenu: (menu: WorkspaceMenu | ProjectMenu) => void;
-  archive: (reference: WorkspaceRef, force?: boolean) => Promise<void>;
+  archive: (refs: WorkspaceRef[], force?: boolean) => Promise<void>;
   removeCategory: (category: Category) => Promise<boolean>;
   hostLabel: (hostId: string) => string | null;
-  projects: readonly Group<ProjectRef>[];
+  navigate: (route: "new" | "settings/hosts") => void;
 }
 
 const centered = { alignItems: "center", justifyContent: "center" } as const;
@@ -191,158 +232,65 @@ const row = {
   paddingRight: 12,
 } as const;
 
-function Timestamp({ date, tree }: { date: string; tree: Tree }) {
-  const [label, setLabel] = useState(() => relativeTime(date, Date.now()));
-  useEffect(() => {
-    const timer = setInterval(() => setLabel(relativeTime(date, Date.now())), 60_000);
-    return () => clearInterval(timer);
-  }, [date]);
-  return (
-    <Text
-      numberOfLines={1}
-      style={{
-        color: tree.colors.quiet,
-        fontSize: tree.view.theme.fontSize?.sm ?? 12,
-        height: 20,
-        lineHeight: 20,
-        marginRight: tree.metrics.timeMargin,
-        flexShrink: 0,
-      }}
-    >
-      {label}
-    </Text>
-  );
-}
-
-function WorkspaceRow({
-  reference,
-  drag,
+function LinkRow({
+  label,
+  hint,
+  icon,
+  press,
   tree,
 }: {
-  reference: WorkspaceRef;
-  drag: Drag;
+  label: string;
+  hint?: string;
+  icon?: string;
+  press: () => void;
   tree: Tree;
 }) {
-  const workspace = useWorkspace(reference);
-  const [hovered, setHovered] = useState(false);
-  const web = tree.view.layout.platform === "web";
-  const touch = tree.metrics.touch || (web && hasCoarsePointer());
-  if (!workspace) return null;
   const { colors, metrics } = tree;
-  const title = workspace.title ?? workspace.name;
-  const indicator = displayIndicator(workspace, tree.reviewed);
-  const label = indicator !== "done" && workspace.indicatorLabel;
-  const time = workspace.statusEnteredAt;
-  const selected = tree.selected === reference.key;
-  const showArchive = hovered && !touch;
-  const hostLabel = tree.hostLabel(reference.hostId);
-  const target = workspaceTarget(title, hostLabel);
-  const rowStyle = (pressed: boolean) => ({
-    ...row,
-    minHeight: metrics.rowHeight,
-    paddingVertical: metrics.rowPadding,
-    paddingTop: metrics.rowPadding,
-    paddingBottom: metrics.rowPadding,
-    paddingRight: metrics.actionSize * (showArchive ? 2 : 1) + 8,
-    backgroundColor:
-      drag.isDragging || selected || pressed ? colors.selected : hovered ? colors.hover : undefined,
-  });
-  const content = (
-    <>
-      <View style={[centered, { width: metrics.icon, height: metrics.titleLine }]}>
-        <Status indicator={indicator} colors={colors} />
-      </View>
-      <View style={[horizontal, { flex: 1, minWidth: 0, gap: 8 }]}>
-        {workspace.pinnedAt && <Icon name="Pin" size={14} color={colors.foregroundMuted} />}
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text
-            numberOfLines={1}
-            style={{
-              color: colors.foreground,
-              fontSize: tree.view.theme.fontSize?.base ?? 14,
-              lineHeight: metrics.titleLine,
-              fontWeight: "400",
-              opacity: hovered ? 1 : 0.76,
-            }}
-          >
-            {title}
-          </Text>
-          {hostLabel && (
-            <Text
-              numberOfLines={1}
-              style={{
-                color: colors.foregroundMuted,
-                fontSize: tree.view.theme.fontSize?.sm ?? 12,
-                lineHeight: metrics.textLine,
-              }}
-            >
-              {hostLabel}
-            </Text>
-          )}
-        </View>
-        {time && !hovered && <Timestamp key={time} date={time} tree={tree} />}
-      </View>
-    </>
-  );
+  const [hover, setHover] = useState(false);
   return (
-    <View
-      onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
-      onPointerLeave={() => setHovered(false)}
-      style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={hint ?? label}
+      onPress={press}
+      onHoverIn={() => setHover(true)}
+      onHoverOut={() => setHover(false)}
+      style={({ pressed }) => ({
+        ...row,
+        gap: 4,
+        marginBottom: metrics.itemGap,
+        minHeight: metrics.linkHeight,
+        backgroundColor: pressed ? colors.selected : hover ? colors.hover : undefined,
+      })}
     >
-      <View {...drag.handle}>
-        <Pressable
-          aria-selected={selected}
-          accessibilityRole="button"
-          accessibilityState={{ selected }}
-          hitSlop={{ top: 1, bottom: 1 }}
-          style={({ pressed }) => rowStyle(pressed)}
-          accessibilityLabel={label ? `${target}、${label}` : target}
-          accessibilityHint={web ? "ドラッグで並べ替え・カテゴリ移動" : "長押しでカテゴリを移動"}
-          onPress={() => tree.open(workspace)}
-          onLongPress={web ? undefined : () => tree.showMenu({ reference, kind: "move" })}
-        >
-          {content}
-        </Pressable>
-      </View>
-      <View style={[horizontal, { position: "absolute", right: 2 }]}>
-        {showArchive && (
-          <Action
-            name="Archive"
-            label={`${target}をアーカイブ`}
-            tree={tree}
-            onPress={() => tree.archive(reference)}
-          />
-        )}
-        <Action
-          name="EllipsisVertical"
-          label={`${target}の操作`}
-          tree={tree}
-          onPress={() => tree.showMenu({ reference, kind: "menu" })}
-        />
-      </View>
-    </View>
+      {icon && <Icon name={icon} size={metrics.touch ? 14 : 12} color={colors.foregroundMuted} />}
+      <Text
+        style={{
+          color: hover ? colors.foreground : colors.foregroundMuted,
+          fontSize: tree.view.theme.fontSize?.sm ?? 12,
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
   );
 }
 
-function CollapsedBadge({
-  group,
-  tree,
-  backdrop,
-}: {
-  group: ProjectGroup;
-  tree: Tree;
-  backdrop: string;
-}) {
-  // Group by live indicator so a status change updates the badge even if refs stay identical.
-  const keys = new Set(group.items.map((ref) => ref.key));
-  const statuses = useWorkspaces({
-    where: (w) => keys.has(w.ref.key),
-    groupBy: (w) => displayIndicator(w, tree.reviewed),
-  });
-  const indicator = projectBadge(statuses.map((status) => status.key));
+function Rows({ group, tree, id }: { group: RowGroup; tree: Tree; id: string | null }) {
+  const hoisted = group.scope === "pins" || tree.display.group !== "project";
   return (
-    indicator && <ProjectBadge indicator={indicator} colors={tree.colors} backdrop={backdrop} />
+    <>
+      {group.leading && <WorkspaceRow tree={tree} reference={group.leading} hoisted={hoisted} />}
+      <SortableRows items={group.rows} categoryId={id} group={group} tree={tree}>
+        {(ref, drag) => <WorkspaceRow reference={ref} drag={drag} tree={tree} hoisted={hoisted} />}
+      </SortableRows>
+      {group.hidden > 0 && (
+        <LinkRow
+          tree={tree}
+          label={group.more ? "表示を減らす" : "さらに " + group.hidden + " 件表示"}
+          press={() => tree.more(group.fold)}
+        />
+      )}
+    </>
   );
 }
 
@@ -352,162 +300,270 @@ function Project({
   categoryId,
   tree,
 }: {
-  group: ProjectGroup;
-  drag: Drag;
+  group: RowGroup;
+  drag?: Drag;
   categoryId: string | null;
   tree: Tree;
 }) {
   const [hovered, setHovered] = useState(false);
+  const [focus, setFocus] = useState(false);
+  const block = useRef<View>(null);
+  const revealing = useRef(false);
   const { colors, metrics } = tree;
-  const key = collapseKey(categoryId, group.key);
-  const expanded = !tree.collapsed.has(key);
-  const { name, ref } = group;
+  const { name, ref, collapsed } = group;
   const web = tree.view.layout.platform === "web";
-  const showCreateRow = expanded && group.items.length === 0;
-  const createLabel = `${name}でワークスペースを作成`;
-  const chevronInset = 12 + metrics.chevronMargin;
+  const expanded = !collapsed;
+  const unowned = group.key === "no-project";
+  const canCreate = ref || unowned;
+  const showCreateRow = expanded && ref && group.items.length === 0;
+  const createLabel = name + "でワークスペースを作成";
+  const badge =
+    ref && collapsed ? projectBadge(group.items.map((w) => tree.statuses.get(w.key)!)) : null;
+  const hover = hovered && !drag?.isDragging && !tree.menuOpen;
+  const press = useRowPress(tree.dragged, () => {
+    revealing.current = collapsed;
+    tree.toggle(group.fold);
+  });
+  const create = () => {
+    if (ref) tree.view.navigation.openProject(ref);
+    else tree.navigate("new");
+  };
+  const inline = metrics.touch && !!canCreate;
+  const chevron = (
+    <Icon
+      name={expanded ? "ChevronDown" : "ChevronRight"}
+      size={inline ? 14 : metrics.chevron}
+      color={inline ? colors.quiet : colors.foregroundMuted}
+    />
+  );
+  const menu = (anchor: MenuAnchor) => tree.showMenu({ kind: "project", group, anchor });
   return (
-    <View style={{ paddingBottom: metrics.groupPadding }}>
+    <View
+      ref={block}
+      collapsable={false}
+      role="group"
+      accessibilityLabel={name}
+      onLayout={() => {
+        if (revealing.current && expanded && block.current) {
+          revealing.current = false;
+          tree.reveal(block.current);
+        }
+      }}
+      style={{ paddingBottom: metrics.groupPadding }}
+    >
       <View
+        {...rowFocus(setFocus)}
         onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
         onPointerLeave={() => setHovered(false)}
         style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
       >
-        <View {...drag.handle}>
+        <View {...drag?.handle} {...(ref ? contextMenu(menu) : undefined)}>
           <Pressable
-            onLongPress={
-              !web && ref ? () => tree.showMenu({ kind: "project", reference: ref, name }) : undefined
-            }
             accessibilityRole="button"
             accessibilityLabel={name}
             accessibilityState={{ expanded }}
             aria-expanded={expanded}
-            onPress={() => tree.toggle(key)}
-            disabled={tree.saving}
+            {...press}
+            onLongPress={
+              !web && ref ? () => tree.showMenu({ kind: "moveProject", group }) : undefined
+            }
             style={({ pressed }) => ({
               ...row,
               minHeight: metrics.groupHeight,
               backgroundColor:
-                drag.isDragging || pressed ? colors.selected : hovered ? colors.hover : undefined,
+                drag?.isDragging || pressed ? colors.selected : hover ? colors.hover : undefined,
             })}
           >
             {({ pressed }) => (
               <>
                 <View style={[centered, { height: metrics.titleLine, width: metrics.icon }]}>
-                  <View style={{ width: metrics.icon, height: metrics.icon }}>
-                    {ref ? (
+                  {ref ? (
+                    <View>
                       <ProjectIcon project={ref} displayName={name} size={metrics.icon} />
-                    ) : (
-                      <Icon name="Folder" size={metrics.icon} color={colors.foregroundMuted} />
-                    )}
-                    {!expanded && (
-                      <CollapsedBadge
-                        group={group}
-                        tree={tree}
-                        backdrop={pressed ? colors.selected : hovered ? colors.hover : colors.sidebar}
-                      />
-                    )}
-                  </View>
+                      {badge && (
+                        <ProjectBadge
+                          indicator={badge}
+                          colors={colors}
+                          backdrop={
+                            pressed ? colors.selected : hover ? colors.hover : colors.sidebar
+                          }
+                        />
+                      )}
+                    </View>
+                  ) : unowned ? (
+                    <Icon name="Folder" size={metrics.icon} color={colors.foregroundMuted} />
+                  ) : (
+                    <StatusGroupIcon
+                      bucket={group.key as keyof typeof statusNames}
+                      size={metrics.chevron}
+                      colors={colors}
+                    />
+                  )}
                 </View>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    color: colors.foregroundMuted,
-                    fontWeight: "500",
-                    fontSize: metrics.groupFont,
-                    lineHeight: metrics.textLine,
-                    marginRight: ref ? metrics.actionSize + 2 : 0,
-                  }}
+                <View
+                  style={[
+                    horizontal,
+                    {
+                      gap: 8,
+                      flex: 1,
+                      minWidth: 0,
+                      marginRight: canCreate ? metrics.actionSize + 2 : 0,
+                    },
+                  ]}
                 >
-                  {name}
-                </Text>
-                <View style={{ marginRight: metrics.chevronMargin }}>
-                  <Icon
-                    name={expanded ? "ChevronDown" : "ChevronRight"}
-                    size={metrics.chevron}
-                    color={colors.foregroundMuted}
-                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      flexShrink: 1,
+                      minWidth: 0,
+                      color: colors.foregroundMuted,
+                      lineHeight: metrics.textLine,
+                      fontWeight: "500",
+                      fontSize: metrics.groupFont,
+                    }}
+                  >
+                    {name}
+                  </Text>
+                  {inline && chevron}
                 </View>
+                {!inline && <View style={{ marginRight: metrics.chevronMargin }}>{chevron}</View>}
               </>
             )}
           </Pressable>
         </View>
-        {ref && !showCreateRow && (hovered || metrics.touch) && (
-          <View style={{ position: "absolute", right: chevronInset + metrics.chevron + 2 }}>
+        {canCreate && (hover || tree.touch || focus) && (
+          <View
+            style={{
+              position: "absolute",
+              right: inline
+                ? 14 - metrics.actionSize / 2
+                : 14 + metrics.chevronMargin + metrics.chevron,
+            }}
+          >
             <Action
               name="Plus"
-              label={createLabel}
+              label={showCreateRow ? name + "に新規ワークスペースを追加" : createLabel}
               tree={tree}
-              onPress={() => tree.view.navigation.openProject(ref)}
+              onPress={create}
             />
           </View>
         )}
       </View>
-      {showCreateRow && ref && (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={createLabel}
-          onPress={() => tree.view.navigation.openProject(ref)}
-          style={({ pressed }) => ({
-            ...row,
-            minHeight: metrics.rowHeight,
-            backgroundColor: pressed ? colors.selected : undefined,
-          })}
-        >
-          <Icon name="Plus" size={metrics.icon} color={colors.foregroundMuted} />
-          <Text style={{ color: colors.foregroundMuted, fontSize: metrics.groupFont }}>
-            新規ワークスペース
-          </Text>
-        </Pressable>
+      {showCreateRow && (
+        <LinkRow
+          label="新規ワークスペース"
+          hint={createLabel}
+          icon="Plus"
+          press={create}
+          tree={tree}
+        />
       )}
-      <SortableRows
-        items={group.items.filter((ref) => expanded || ref.key === tree.selected)}
-        categoryId={categoryId}
-        projectKey={group.key}
-        tree={tree}
-      >
-        {(ref, drag) => <WorkspaceRow reference={ref} drag={drag} tree={tree} />}
-      </SortableRows>
+      <Rows group={group} tree={tree} id={categoryId} />
     </View>
   );
 }
 
-function Action({
-  name,
-  label,
+function SectionProjects({ tree, section }: { tree: Tree; section: CategorySection }) {
+  const { id, groups } = section;
+  const owned = groups.filter((g) => g.ref);
+  return (
+    <View style={{ paddingTop: tree.metrics.groupLead, paddingHorizontal: 8 }}>
+      {groups.length === 0 && (
+        <Text
+          style={{
+            color: tree.colors.foregroundMuted,
+            fontSize: tree.view.theme.fontSize?.sm ?? 12,
+            lineHeight: tree.metrics.textLine,
+            padding: 8,
+            marginBottom: tree.metrics.groupPadding,
+          }}
+        >
+          ワークスペースがありません
+        </Text>
+      )}
+      {groups
+        .filter((g) => !g.ref)
+        .map((group) =>
+          group.key === "all" ? (
+            <Rows key={group.key} tree={tree} group={group} id={id} />
+          ) : (
+            <Project key={group.key} group={group} categoryId={id} tree={tree} />
+          ),
+        )}
+      {owned.length > 0 && (
+        <SortableRows items={owned} categoryId={id} tree={tree}>
+          {(group, drag) => <Project tree={tree} categoryId={id} group={group} drag={drag} />}
+        </SortableRows>
+      )}
+    </View>
+  );
+}
+
+function Jump({
+  index,
   tree,
+  scope,
+}: {
+  index: number;
+  tree: Tree;
+  scope: PluginActionScope | null;
+}) {
+  useActionHandler(
+    "jump." + (index + 1),
+    () => {
+      const target = tree.shortcuts[index];
+      if (target) tree.open(target);
+    },
+    { scope },
+  );
+  return null;
+}
+
+function SectionTitle({
+  tree,
+  name,
+  collapsed,
   onPress,
 }: {
-  name: string;
-  label: string;
   tree: Tree;
+  name: string;
+  collapsed: boolean;
   onPress: () => void;
 }) {
   const { colors, metrics } = tree;
-  const [hovered, setHovered] = useState(false);
-  const size = metrics.actionSize;
+  const [hover, setHover] = useState(false);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
-      onHoverIn={() => setHovered(true)}
-      onHoverOut={() => setHovered(false)}
+      accessibilityLabel={name}
+      aria-expanded={!collapsed}
+      accessibilityState={{ expanded: !collapsed }}
       onPress={onPress}
-      style={({ pressed }) => ({
-        ...centered,
-        width: size,
-        height: size,
-        borderRadius: 6,
-        backgroundColor: pressed ? colors.selected : hovered ? colors.hover : undefined,
-      })}
+      onHoverIn={() => setHover(true)}
+      onHoverOut={() => setHover(false)}
+      style={[
+        horizontal,
+        {
+          paddingLeft: 8,
+          flex: 1,
+          gap: 8,
+          paddingTop: metrics.sectionTop,
+          paddingBottom: metrics.sectionBottom,
+        },
+      ]}
     >
-      <Icon
-        name={name}
-        size={metrics.touch ? 18 : 15}
-        color={hovered ? colors.foreground : colors.foregroundMuted}
-      />
+      <Text
+        style={{
+          color: hover ? colors.foreground : colors.foregroundMuted,
+          fontSize: tree.view.theme.fontSize?.sm ?? 12,
+          lineHeight: metrics.textLine,
+        }}
+      >
+        {name}
+      </Text>
+      {(hover || tree.touch || collapsed) && (
+        <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.quiet} />
+      )}
     </Pressable>
   );
 }
@@ -515,10 +571,12 @@ function Action({
 function Section({
   tree,
   category,
+  section,
   edit,
 }: {
   tree: Tree;
   category: Category | null;
+  section: CategorySection;
   edit: (edit: Edit) => void;
 }) {
   const { view, colors, metrics } = tree;
@@ -531,7 +589,7 @@ function Section({
   const target: DropTarget | undefined = collisions?.[0]?.data?.target;
   const targeted = target?.kind === "category" && target.id === id;
   const key = collapseKey(id);
-  const expanded = !tree.collapsed.has(key);
+  const expanded = !section.collapsed;
   const detail = {
     color: colors.foregroundMuted,
     fontSize: view.theme.fontSize?.sm ?? 12,
@@ -568,7 +626,6 @@ function Section({
           accessibilityState={{ expanded }}
           aria-expanded={expanded}
           onPress={() => tree.toggle(key)}
-          disabled={tree.saving}
           onHoverIn={() => setHovered(true)}
           onHoverOut={() => setHovered(false)}
           style={({ pressed }) => ({
@@ -620,43 +677,18 @@ function Section({
           />
         )}
       </View>
-      {expanded && <SectionProjects tree={tree} id={id} />}
+      {expanded ? (
+        <SectionProjects tree={tree} section={section} />
+      ) : (
+        section.peek && (
+          <View style={{ paddingHorizontal: 8 }}>
+            <WorkspaceRow tree={tree} reference={section.peek} hoisted />
+          </View>
+        )
+      )}
     </View>
   );
 }
-
-// Hit-testing updates on every pointer move. Keep list and slot identities
-// stable while dnd-kit animates the change of position.
-const SectionProjects = memo(function SectionProjects({
-  tree,
-  id,
-}: {
-  tree: Tree;
-  id: string | null;
-}) {
-  const groups = useWorkspaces(projectQuery(id, tree.index, tree.moves));
-  const projects = sectionProjects(tree.projects, groups, tree.index, id);
-  return (
-    <View style={{ paddingTop: tree.metrics.groupLead, paddingHorizontal: 8 }}>
-      {projects.length === 0 && (
-        <Text
-          style={{
-            color: tree.colors.foregroundMuted,
-            fontSize: tree.view.theme.fontSize?.sm ?? 12,
-            lineHeight: tree.metrics.textLine,
-            padding: 8,
-            marginBottom: tree.metrics.groupPadding,
-          }}
-        >
-          ワークスペースがありません
-        </Text>
-      )}
-      <SortableRows items={projects} categoryId={id} tree={tree}>
-        {(group, drag) => <Project tree={tree} categoryId={id} group={group} drag={drag} />}
-      </SortableRows>
-    </View>
-  );
-});
 
 // Keep the line behind the dragged text, with its ends visible above the block.
 function InsertionLine({ color }: { color: string }) {
@@ -694,6 +726,7 @@ function Loading({ color }: { color: string }) {
     <View
       accessibilityLabel="読み込み中"
       accessibilityState={{ busy: true }}
+      aria-busy
       style={{ padding: 20, gap: 24 }}
     >
       {[1, 0.7, 0.4].map((opacity) => (
@@ -717,21 +750,10 @@ function Loading({ color }: { color: string }) {
 
 export function Categories(view: PluginSidebarViewProps) {
   const host = useSettings(categorySettings);
-  const layout = useSettings(layoutSettings);
-  const [pendingOrder, setPendingOrder] = useState<Layout["order"]>();
-  const state = useSidebarState(view);
+  const device = useLayout();
+  const { settings: layout } = device;
   const hosts = useHosts();
-  const toast = useToast();
-  const projects = useProjects({ groupBy: (project) => project.displayName });
-  const releaseTarget = useRef<DropTarget | undefined>(undefined);
-  const sensors = useSensors(
-    useSensor(RowMouseSensor, { activationConstraint: { distance: 6 }, releaseTarget }),
-    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
-  );
-  const [edit, setEdit] = useState<Edit | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [draftName, setDraftName] = useState("");
-  const [menu, setMenu] = useState<WorkspaceMenu | ProjectMenu | null>(null);
+  const details = useHostDetails(hosts);
   const colors = sidebarColors(view.theme.colors);
   const { fontSize } = view.theme;
   const metrics = sidebarMetrics(
@@ -747,7 +769,7 @@ export function Categories(view: PluginSidebarViewProps) {
   if (host.status === "loading" || layout.status === "loading")
     return <Loading color={colors.selected} />;
 
-  function failure(summary: string, message: string, reload: () => Promise<void>) {
+  function failure(summary: string, message: string, reload: () => void) {
     return (
       <View style={{ padding: 16, gap: 12 }}>
         <Text
@@ -778,10 +800,169 @@ export function Categories(view: PluginSidebarViewProps) {
     return failure("カテゴリを読み込めませんでした", host.error, host.reload);
   if (layout.status !== "ready")
     return failure("表示設定を読み込めませんでした", layout.error, layout.reload);
+
+  if (!device.values) return <Loading color={colors.selected} />;
+  return (
+    <Sidebar
+      {...{
+        view,
+        host,
+        layout: device.values,
+        update: device.update,
+        hosts,
+        details,
+        colors,
+        metrics,
+      }}
+    >
+      {host.saveError && failure("カテゴリを保存できませんでした", host.saveError, host.reload)}
+      {layout.saveError &&
+        failure("表示設定を保存できませんでした", layout.saveError, layout.reload)}
+      {details.error &&
+        failure("ワークスペースを読み込めませんでした", details.error, details.reload)}
+    </Sidebar>
+  );
+}
+
+type Warning = { ref: WorkspaceRef; name: string; messages: string[] };
+
+function Sidebar({
+  view,
+  host,
+  layout,
+  update,
+  hosts,
+  details,
+  colors,
+  metrics,
+  children,
+}: {
+  view: PluginSidebarViewProps;
+  host: Extract<SettingsState<typeof categorySettings.schema>, { status: "ready" }>;
+  layout: Layout;
+  update: ReturnType<typeof useLayout>["update"];
+  hosts: ReturnType<typeof useHosts>;
+  details: Tree["details"];
+  colors: Tree["colors"];
+  metrics: Tree["metrics"];
+  children: ReactNode;
+}) {
+  const { fontSize } = view.theme;
   const { categories } = host.values;
   const index = categoryIndex(host.values);
-  const moveProject = (ref: ProjectRef, id: string | null) =>
-    host.save(assignProject(host.values, ref.key, id), host.revision);
+  const [pendingOrder, setPendingOrder] = useState<Layout["order"]>();
+  const state = useSidebarState(view);
+  const toast = useToast();
+  const releaseTarget = useRef<DropTarget | undefined>(undefined);
+  const sensors = useSensors(
+    useSensor(RowMouseSensor, { activationConstraint: { distance: 6 }, releaseTarget }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
+  );
+  const [edit, setEdit] = useState<Edit | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const [menu, setMenu] = useState<WorkspaceMenu | ProjectMenu | null>(null);
+
+  const [showDisplay, setShowDisplay] = useState(false);
+  const [expanded, setExpanded] = useState(new Set<string>());
+  const [editing, editTitle] = useState<string>();
+  const [selection, setSelection] = useState<Selection>();
+  const [warnings, setWarnings] = useState<Warning[]>([]);
+  const [archiving, setArchiving] = useState(new Set<string>());
+  const [indicators, setIndicators] = useState(new Set<string>());
+  const dragged = useRef(false);
+  const viewport = useRef<View>(null);
+  const scroll = useRef<ScrollView>(null);
+  const offset = useRef(0);
+  const active = useRef(state.selected);
+  active.current = state.selected;
+  const list = useProjection(
+    index,
+    state,
+    pendingOrder ? { ...layout, order: pendingOrder } : layout,
+    expanded,
+    hosts,
+    details,
+    view.active.workspace?.hostId,
+  );
+  const shownHosts = hosts.filter((h) => list.hosts.has(h.serverId));
+  const select = (key: string, range: boolean) =>
+    setSelection((current) => selectRow(current, key, range, list.visible));
+  const touch = metrics.touch || hasCoarsePointer();
+  const selected = list.workspaces.filter((w) => selection?.keys.has(w.key));
+  const modal = !!(menu || edit || editing || adding || showDisplay || warnings.length);
+  const nav = useNavigationShortcuts(state, list.shortcuts, !selection && !modal);
+  const scope = useActionScope("selection", { active: !!selection && !modal });
+  useActionHandler("cancel-selection", () => setSelection(undefined), { scope });
+  useActionHandler(
+    "archive-selection",
+    () => {
+      if (selected.length && !archiving.size) void archive(selected);
+    },
+    { scope },
+  );
+  function display(change: Partial<Tree["display"]>) {
+    update((v) => ({ ...v, display: { ...list.display, ...v.display, ...change } }));
+  }
+
+  async function archive(refs: WorkspaceRef[], force = false) {
+    setMenu(null);
+    setWarnings([]);
+    const confirm: Warning[] = [];
+    const archived = new Set<string>();
+    await Promise.all(
+      refs.map(async (ref) => {
+        const workspace = details.workspace(ref);
+        const name = workspace?.name ?? ref.id;
+        const markBusy = (current: Set<string>) => new Set(current).add(ref.key);
+        const reset = (current: Set<string>) => {
+          const next = new Set(current);
+          next.delete(ref.key);
+          return next;
+        };
+        setArchiving(markBusy);
+        const timer = setTimeout(() => setIndicators(markBusy), 150);
+        try {
+          const result = await state.perform(ref, { kind: "archive", force });
+          if (result && "archivedAt" in result && result.archivedAt) {
+            archived.add(ref.key);
+            if ("directoryLeftBehind" in result && result.directoryLeftBehind)
+              toast.show(name + " のディレクトリは残っています");
+            if (active.current === ref.key) {
+              const project = list.allProjects
+                .flatMap((g) => g.items)
+                .find((p) => p.hostId === ref.hostId && p.id === workspace?.projectId);
+              if (project) view.navigation.openProject(project);
+              else await openExternalUrl("paseo://new");
+            }
+          }
+        } catch (error) {
+          if (error instanceof ArchiveWarningsError && !force)
+            confirm.push({ ref, name, messages: error.warnings });
+          else toast.error(error instanceof Error ? error.message : String(error));
+        } finally {
+          clearTimeout(timer);
+          setArchiving(reset);
+          setIndicators(reset);
+        }
+      }),
+    );
+    setWarnings(confirm);
+    setSelection((s) => {
+      if (!s) return;
+      const keys = new Set([...s.keys].filter((key) => !archived.has(key)));
+      return keys.size ? { ...s, keys, base: undefined } : undefined;
+    });
+  }
+  const moveProject = async (refs: readonly ProjectRef[], id: string | null) => {
+    const normalized = [...normalizeFolds(layout.collapsed, index, list.allProjects)];
+    if (normalized.some((key, i) => key !== layout.collapsed[i]))
+      update((v) => ({ ...v, collapsed: normalized }));
+    return host.save(
+      refs.reduce((values, ref) => assignProject(values, ref.key, id), host.values),
+      host.revision,
+    );
+  };
 
   const drop = async ({ active, activatorEvent, collisions }: DragEndEvent) => {
     const source = active.data.current as SortableSlot;
@@ -789,19 +970,19 @@ export function Categories(view: PluginSidebarViewProps) {
       activatorEvent.type === "mousedown" ? releaseTarget.current : collisions?.[0]?.data?.target;
     if (!source?.reference || !target) return;
     const { reference } = source;
-    const next = orderForDrop(layout.values, source, target);
+    const next = orderForDrop(layout, source, target);
     if (next) setPendingOrder(next.order);
     try {
       if (target.kind === "category") {
         if (reference.kind === "project") {
-          if (!(await moveProject(reference, target.id))) return;
+          if (!(await moveProject(source.projects ?? [reference], target.id))) return;
         } else {
           await state.perform(reference, { kind: "move", id: target.id });
         }
       }
       // Only persist the new position after a successful category move.
       // Settings failures appear inline with a reload action for revision conflicts.
-      if (next) return await layout.save(next, layout.revision);
+      if (next) update((v) => ({ ...v, order: next.order }));
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -811,145 +992,292 @@ export function Categories(view: PluginSidebarViewProps) {
 
   const tree: Tree = {
     ...state,
+    ...list,
     view,
     colors,
     metrics,
     index,
+    details,
+    dragged,
+    editing,
+    editTitle,
+    archiving,
+    indicators,
+    touch,
+    selection,
+    select,
+    archive,
+    hints: nav.hints,
     showMenu: setMenu,
-    projects,
-    hostLabel: (hostId) => workspaceHostLabel(hosts, hostId),
-    async archive(reference, force) {
-      setMenu(null);
-      try {
-        await state.perform(reference, { kind: "archive", force });
-      } catch (error) {
-        if (error instanceof ArchiveWarningsError) {
-          setMenu({ reference, kind: "archive", warnings: error.warnings });
-        } else {
-          toast.error(error instanceof Error ? error.message : String(error));
-        }
-      }
+    menuOpen: modal,
+    menuKey: menu && "reference" in menu ? menu.reference.key : undefined,
+    hostLabel: (hostId) => workspaceHostLabel(shownHosts, hostId),
+    navigate(route) {
+      view.dismiss();
+      void openExternalUrl("paseo://" + route).catch((e) => toast.error(String(e)));
     },
     async removeCategory(category) {
       return host.save(deleteCategory(host.values, category.id), host.revision);
     },
     uncategorizedName: host.values.uncategorizedName,
-    saving: layout.saving || !!pendingOrder,
-    order: pendingOrder ?? layout.values.order,
-    collapsed: new Set(layout.values.collapsed),
+    saving: host.saving || !!pendingOrder,
     toggle(key) {
-      const collapsed = toggleCollapsed(layout.values.collapsed, key);
-      return layout.save({ ...layout.values, collapsed }, layout.revision);
+      update((v) => ({
+        ...v,
+        collapsed: toggleCollapsed([...normalizeFolds(v.collapsed, index, list.allProjects)], key),
+      }));
+    },
+    more(key) {
+      setExpanded((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(key)) next.add(key);
+        return next;
+      });
+    },
+    reveal(block) {
+      viewport.current?.measureInWindow((_x, top, _w, height) =>
+        block.measureInWindow((_x, y, _w, h) => {
+          const delta = Math.min(y - top, y + h - top - height);
+          if (delta > 0) scroll.current?.scrollTo({ y: offset.current + delta, animated: true });
+        }),
+      );
     },
   };
   async function addCategory(name: string) {
     const trimmed = name.trim();
-    if (!trimmed || host.status !== "ready") return;
+    if (!trimmed || host.saving) return;
     const id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
-    if (await host.save({ ...host.values, categories: [...categories, { id, name: trimmed }] }, host.revision)) {
+    if (
+      await host.save(
+        { ...host.values, categories: [...categories, { id, name: trimmed }] },
+        host.revision,
+      )
+    ) {
       setAdding(false);
       setDraftName("");
     }
   }
 
-  const list = (
-    <ScrollView
-      style={{ flex: 1 }}
-      showsVerticalScrollIndicator={false}
-      contentContainerStyle={{ paddingHorizontal: 8 }}
-    >
-      <View
-        style={[
-          horizontal,
-          {
-            paddingLeft: 8,
-            paddingRight: metrics.touch ? 0 : 2,
-            minHeight: metrics.sectionTop + metrics.textLine + metrics.sectionBottom,
-          },
-        ]}
+  const filtered = !!(
+    list.display.hosts.length ||
+    list.display.projects.length ||
+    list.display.labelFilter.length
+  );
+  const disconnected =
+    hosts.length > 0 && hosts.every((h) => h.status === "error" || h.status === "offline");
+  const empty = !list.pinned.items.length && !list.sections.some((s) => s.groups.length);
+  const close = () => setMenu(null);
+  const group = menu && "group" in menu ? menu.group : undefined;
+  const project = group?.ref;
+  const workspace = menu && "reference" in menu ? details.workspace(menu.reference) : undefined;
+  const content = (
+    <View ref={viewport} style={{ flex: 1 }} collapsable={false}>
+      <ScrollView
+        ref={scroll}
+        scrollEventThrottle={16}
+        onScroll={(e) => (offset.current = e.nativeEvent.contentOffset.y)}
+        style={{ flex: 1 }}
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingHorizontal: 8 }}
       >
-        <Text accessibilityRole="header" style={[detail, { flex: 1 }]}>
-          カテゴリ
-        </Text>
-        <Action
-          name="Plus"
-          tree={tree}
-          label="カテゴリを追加"
-          onPress={() => {
-            setEdit(null);
-            setAdding(true);
-          }}
-        />
-      </View>
-      {adding && (
-        <View style={[horizontal, { gap: 4, paddingHorizontal: 8, paddingVertical: 4 }]}>
-          <TextInput
-            autoFocus
-            accessibilityLabel="カテゴリ名"
-            placeholder="カテゴリ名"
-            placeholderTextColor={colors.quiet}
-            value={draftName}
-            onChangeText={setDraftName}
-            onSubmitEditing={() => void addCategory(draftName)}
-            onKeyPress={(event) => {
-              if (event.nativeEvent.key === "Escape") {
-                setAdding(false);
-                setDraftName("");
-              }
-            }}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              color: colors.foreground,
-              backgroundColor: colors.surface1,
-              borderWidth: 1,
-              borderColor: colors.border,
-              borderRadius: 6,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-              fontSize: fontSize?.base ?? 14,
+        {children}
+        {!!list.pinned.items.length && (
+          <View style={{ paddingBottom: metrics.groupPadding }}>
+            <SectionTitle
+              name="ピン留め"
+              tree={tree}
+              collapsed={list.pinned.collapsed}
+              onPress={() => tree.toggle("pins")}
+            />
+            <Rows tree={tree} group={list.pinned} id={null} />
+          </View>
+        )}
+        <View style={[horizontal, { paddingRight: touch ? 0 : 2 }]}>
+          <SectionTitle
+            name="ワークスペース"
+            tree={tree}
+            collapsed={list.folded}
+            onPress={() => tree.toggle("workspaces")}
+          />
+          <Action
+            name="SlidersHorizontal"
+            label="表示設定"
+            tree={tree}
+            onPress={() => setShowDisplay(true)}
+          />
+          <Action
+            name="Plus"
+            tree={tree}
+            label="カテゴリを追加"
+            onPress={() => {
+              setEdit(null);
+              setAdding(true);
             }}
           />
-          <Pressable
-            accessibilityRole="button"
-            disabled={!draftName.trim() || host.saving}
-            onPress={() => void addCategory(draftName)}
-            style={({ pressed }) => ({
-              paddingHorizontal: 8,
-              paddingVertical: 5,
-              borderRadius: 6,
-              backgroundColor: pressed ? colors.selected : colors.accent,
-            })}
-          >
-            <Text style={{ color: colors.accentForeground, fontSize: fontSize?.sm ?? 12 }}>追加</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              setAdding(false);
-              setDraftName("");
-            }}
-            style={({ pressed }) => ({
-              paddingHorizontal: 8,
-              paddingVertical: 5,
-              borderRadius: 6,
-              backgroundColor: pressed ? colors.selected : undefined,
-            })}
-          >
-            <Text style={{ color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 }}>キャンセル</Text>
-          </Pressable>
+        </View>
+        {adding && (
+          <View style={[horizontal, { gap: 4, paddingHorizontal: 8, paddingVertical: 4 }]}>
+            <TextInput
+              autoFocus
+              accessibilityLabel="カテゴリ名"
+              placeholder="カテゴリ名"
+              placeholderTextColor={colors.quiet}
+              value={draftName}
+              onChangeText={setDraftName}
+              onSubmitEditing={() => void addCategory(draftName)}
+              onKeyPress={(event) => {
+                if (event.nativeEvent.key === "Escape") {
+                  setAdding(false);
+                  setDraftName("");
+                }
+              }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                color: colors.foreground,
+                backgroundColor: colors.surface1,
+                borderWidth: 1,
+                borderColor: colors.border,
+                borderRadius: 6,
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                fontSize: fontSize?.base ?? 14,
+              }}
+            />
+            <Pressable
+              accessibilityRole="button"
+              disabled={!draftName.trim() || host.saving}
+              onPress={() => void addCategory(draftName)}
+              style={({ pressed }) => ({
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: pressed ? colors.selected : colors.accent,
+              })}
+            >
+              <Text style={{ color: colors.accentForeground, fontSize: fontSize?.sm ?? 12 }}>
+                追加
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setAdding(false);
+                setDraftName("");
+              }}
+              style={({ pressed }) => ({
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: pressed ? colors.selected : undefined,
+              })}
+            >
+              <Text style={{ color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 }}>
+                キャンセル
+              </Text>
+            </Pressable>
+          </View>
+        )}
+
+        {list.folded ? (
+          list.peek && <WorkspaceRow tree={tree} reference={list.peek} hoisted />
+        ) : empty && details.loading && !details.error ? (
+          <Loading color={colors.selected} />
+        ) : (
+          <>
+            {empty && filtered && (
+              <>
+                <Text
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: fontSize?.sm ?? 12,
+                    padding: 8,
+                  }}
+                >
+                  一致するワークスペースがありません
+                </Text>
+                <LinkRow
+                  tree={tree}
+                  label="フィルターをクリア"
+                  press={() => display({ projects: [], hosts: [], labelFilter: [] })}
+                />
+              </>
+            )}
+            {empty &&
+              !filtered &&
+              !details.error &&
+              (disconnected ? (
+                <LinkRow
+                  tree={tree}
+                  label="ホストに接続できません。ホスト設定を開く"
+                  icon="Server"
+                  press={() => tree.navigate("settings/hosts")}
+                />
+              ) : (
+                <LinkRow
+                  tree={tree}
+                  label="新規ワークスペース"
+                  icon="Plus"
+                  press={() => tree.navigate("new")}
+                />
+              ))}
+            {(!empty || !filtered) &&
+              list.sections.map((section, i) => (
+                <Section
+                  key={section.id ?? ""}
+                  tree={tree}
+                  section={section}
+                  category={categories[i] ?? null}
+                  edit={setEdit}
+                />
+              ))}
+          </>
+        )}
+        <InsertionLine color={colors.accent} />
+      </ScrollView>
+    </View>
+  );
+  return (
+    <>
+      {Array.from({ length: 9 }, (_, index) => (
+        <Jump key={index} index={index} tree={tree} scope={nav.scope} />
+      ))}
+      {view.layout.platform === "web" ? (
+        <DndContext
+          sensors={sensors}
+          collisionDetection={rowCollision}
+          autoScroll={dragAutoScroll}
+          onDragStart={() => {
+            dragged.current = true;
+          }}
+          onDragEnd={drop}
+        >
+          {content}
+        </DndContext>
+      ) : (
+        content
+      )}
+      {selection && (
+        <View
+          style={[
+            horizontal,
+            { padding: 8, gap: 8, borderTopColor: colors.border, borderTopWidth: 1 },
+          ]}
+        >
+          <Text style={{ flex: 1, color: colors.foreground, fontSize: metrics.groupFont }}>
+            {selected.length} 件選択中
+          </Text>
+          {!!selected.length && !archiving.size && (
+            <Action
+              tree={tree}
+              name="Archive"
+              label="選択したワークスペースをアーカイブ"
+              onPress={() => void archive(selected)}
+            />
+          )}
+          <Action tree={tree} name="X" label="選択を終了" onPress={() => setSelection(undefined)} />
         </View>
       )}
-      {host.saveError &&
-        !edit &&
-        !menu &&
-        failure("カテゴリを保存できませんでした", host.saveError, host.reload)}
-      {layout.saveError &&
-        failure("表示設定を保存できませんでした", layout.saveError, layout.reload)}
-      {[...categories, null].map((category) => (
-        <Section key={category?.id ?? ""} tree={tree} category={category} edit={setEdit} />
-      ))}
-      <InsertionLine color={colors.accent} />
       {edit && (
         <CategoryDialog
           edit={edit}
@@ -961,49 +1289,110 @@ export function Categories(view: PluginSidebarViewProps) {
           }}
         />
       )}
-      {menu?.kind === "project" ? (
-        <MoveDialog
+
+      {showDisplay && (
+        <DisplayDialog
           theme={view.theme}
-          target={workspaceTarget(menu.name, tree.hostLabel(menu.reference.hostId))}
-          categories={categories}
-          current={index.projectCategory(menu.reference)}
-          resetLabel={`${tree.uncategorizedName}にする`}
-          pending={host.saving}
-          error={host.saveError}
-          move={async (id) => {
-            if (await moveProject(menu.reference, id)) setMenu(null);
-          }}
-          close={() => setMenu(null)}
+          close={() => setShowDisplay(false)}
+          display={list.display}
+          update={display}
+          hosts={hosts}
+          projects={list.allProjects}
+          labels={list.labels.map((l) => l.title!)}
         />
-      ) : (
-        menu && (
-          <WorkspaceDialog
-            index={index}
-            key={menu.reference.key}
-            menu={menu}
-            hostLabel={tree.hostLabel(menu.reference.hostId)}
-            archive={tree.archive}
-            uncategorizedName={tree.uncategorizedName}
-            categories={categories}
-            theme={view.theme}
-            moves={tree.moves}
-            perform={tree.perform}
-            close={() => setMenu(null)}
-          />
-        )
       )}
-    </ScrollView>
-  );
-  return view.layout.platform === "web" ? (
-    <DndContext
-      sensors={sensors}
-      collisionDetection={rowCollision}
-      autoScroll={dragAutoScroll}
-      onDragEnd={drop}
-    >
-      {list}
-    </DndContext>
-  ) : (
-    list
+      {!!warnings.length && (
+        <ArchiveDialog
+          theme={view.theme}
+          warnings={warnings}
+          close={() => setWarnings([])}
+          confirm={() =>
+            archive(
+              warnings.map((w) => w.ref),
+              true,
+            )
+          }
+        />
+      )}
+      {group &&
+        project &&
+        (menu?.kind === "project" ? (
+          <OptionsDialog
+            theme={view.theme}
+            title="プロジェクトの操作"
+            anchor={menu.anchor}
+            close={close}
+            target={workspaceTarget(group.name, tree.hostLabel(project.hostId))}
+            pending={false}
+            error={null}
+            options={[
+              {
+                title: "新規ワークスペース",
+                icon: "Plus",
+                onPress: () => {
+                  close();
+                  view.navigation.openProject(project);
+                },
+              },
+              {
+                title: "カテゴリへ移動",
+                icon: "FolderInput",
+                onPress: () => setMenu({ kind: "moveProject", group }),
+              },
+            ]}
+          />
+        ) : (
+          <MoveDialog
+            theme={view.theme}
+            target={workspaceTarget(group.name, tree.hostLabel(project.hostId))}
+            categories={categories}
+            current={index.projectCategory(project)}
+            resetLabel={tree.uncategorizedName + "にする"}
+            pending={host.saving}
+            error={host.saveError}
+            move={async (id) => {
+              if (await moveProject(group.projects ?? [project], id)) close();
+            }}
+            close={close}
+          />
+        ))}
+      {menu && "reference" in menu && (
+        <WorkspaceDialog
+          index={index}
+          key={menu.reference.key}
+          menu={menu}
+          hostLabel={tree.hostLabel(menu.reference.hostId)}
+          archive={archive}
+          uncategorizedName={tree.uncategorizedName}
+          categories={categories}
+          theme={view.theme}
+          moves={state.moves}
+          perform={state.perform}
+          close={close}
+          branch={workspace?.gitRuntime?.currentBranch ?? workspace?.branch ?? null}
+          labels={list.labels
+            .filter((l) => l.items.some((w) => w.hostId === menu.reference.hostId))
+            .map((l) => l.title!)}
+          indicator={list.statuses.get(menu.reference.key)!}
+          editInline={
+            touch
+              ? undefined
+              : () => {
+                  close();
+                  editTitle(menu.reference.key);
+                }
+          }
+          mark={(w) => {
+            close();
+            if (list.statuses.get(w.ref.key) === "done") state.markUnread(w);
+            else state.markRead(w.ref.key);
+          }}
+          select={() => {
+            close();
+            select(menu.reference.key, false);
+          }}
+        />
+      )}
+    </>
   );
 }
