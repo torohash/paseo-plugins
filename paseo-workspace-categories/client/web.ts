@@ -104,6 +104,9 @@ export function bindDragSource(
         env.window.removeEventListener("click", suppressClick, true);
       };
       env.window.addEventListener("click", suppressClick, true);
+      // Moving the row can remove it before the browser dispatches a click.
+      // Limit suppression to this release so the next user action still works.
+      setTimeout(() => env.window.removeEventListener("click", suppressClick, true), 0);
     };
     const onCancel = () => {
       cleanup();
