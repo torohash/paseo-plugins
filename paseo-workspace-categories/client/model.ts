@@ -11,6 +11,7 @@ import type {
   WorkspaceRef,
 } from "@getpaseo/plugin/client";
 import { z } from "zod";
+import type { CategoryValues } from "../shared/categories";
 
 export const layoutSettings = defineSettings({
   id: "layout",
@@ -21,15 +22,45 @@ export const layoutSettings = defineSettings({
 
 export type Moves = ReadonlyMap<string, string | null>;
 
+export function categoryIndex({ categories, projectCategories }: CategoryValues) {
+  const ids = new Set(categories.map((category) => category.id));
+  return {
+    ids,
+    projectCategory(project: ProjectRef | null) {
+      const id = project && projectCategories[project.key];
+      return id && ids.has(id) ? id : null;
+    },
+  };
+}
+
+export type CategoryIndex = ReturnType<typeof categoryIndex>;
+
+export function assignProject(values: CategoryValues, key: string, id: string | null) {
+  const projectCategories = { ...values.projectCategories };
+  if (id === null) delete projectCategories[key];
+  else projectCategories[key] = id;
+  return { ...values, projectCategories };
+}
+
+export function deleteCategory(values: CategoryValues, id: string) {
+  return {
+    ...values,
+    categories: values.categories.filter((category) => category.id !== id),
+    projectCategories: Object.fromEntries(
+      Object.entries(values.projectCategories).filter(([, assigned]) => assigned !== id),
+    ),
+  };
+}
+
 export function workspaceCategory(
   workspace: PluginWorkspaceSnapshot,
-  ids: ReadonlySet<string>,
+  index: CategoryIndex,
   moves?: Moves,
 ) {
   const id = moves?.has(workspace.ref.key)
     ? moves.get(workspace.ref.key)
     : workspace.metadata.workspaceCategory;
-  return typeof id === "string" && ids.has(id) ? id : null;
+  return typeof id === "string" && index.ids.has(id) ? id : index.projectCategory(workspace.project);
 }
 
 export type WorkspaceAction =
@@ -87,24 +118,20 @@ export function workspaceTarget(name: string, hostLabel: string | null) {
   return hostLabel ? `${name}（${hostLabel}）` : name;
 }
 
-export const visibleProjects = {
-  where: (workspace: PluginWorkspaceSnapshot) => !workspace.archivingAt && !workspace.background,
-  groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
-};
-
 export function projectQuery(
   categoryId: string | null,
-  categoryIds: ReadonlySet<string>,
+  index: CategoryIndex,
   moves?: Moves,
 ) {
   return {
     where(workspace: PluginWorkspaceSnapshot) {
       return (
-        visibleProjects.where(workspace) &&
-        categoryId === workspaceCategory(workspace, categoryIds, moves)
+        !workspace.archivingAt &&
+        !workspace.background &&
+        categoryId === workspaceCategory(workspace, index, moves)
       );
     },
-    groupBy: visibleProjects.groupBy,
+    groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
     orderBy(a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) {
       return (
         (b.pinnedAt ?? "").localeCompare(a.pinnedAt ?? "") ||
@@ -125,7 +152,7 @@ export interface ProjectGroup {
 export function sectionProjects(
   projects: readonly Group<ProjectRef>[],
   groups: readonly Group<WorkspaceRef>[],
-  occupied: ReadonlySet<string>,
+  index: CategoryIndex,
   categoryId: string | null,
 ) {
   const rows = new Map(groups.map((group) => [group.key, group.items]));
@@ -133,8 +160,8 @@ export function sectionProjects(
   for (const { key: name, items } of projects) {
     for (const ref of items) {
       const workspaces = rows.get(ref.key);
-      // Empty projects have no category assignment. Show them once in 未分類.
-      if (!workspaces && (categoryId !== null || occupied.has(ref.key))) continue;
+      // Keep the home row even when every workspace has an override elsewhere.
+      if (!workspaces && index.projectCategory(ref) !== categoryId) continue;
       result.push({ key: ref.key, ref, name, items: workspaces ?? [] });
     }
   }

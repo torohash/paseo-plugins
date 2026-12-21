@@ -1,6 +1,7 @@
 {
   "id": "paseo-workspace-categories",
   "name": "Workspace Categories",
+  "build": [["npm", "ci", "--omit=dev"]],
   "media": [],
   "requirements": {
     "paseo": ">=0.22.1"

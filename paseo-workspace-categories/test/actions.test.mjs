@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyWorkspaceAction, ArchiveWarningsError, projectQuery } from "../client/model.ts";
-import { bindDropTarget, hitTestDropTarget } from "../client/web.ts";
+import {
+  applyWorkspaceAction,
+  ArchiveWarningsError,
+  categoryIndex,
+  projectQuery,
+} from "../client/model.ts";
 
 const reference = { key: "second:w", id: "w", hostId: "second" };
 
@@ -84,7 +88,8 @@ test("Paseo 0.22.1 returns the warning alongside its archive error", async () =>
 test("archiving workspaces disappear even during a category move", () => {
   const moves = new Map([[reference.key, "a"]]);
   const item = { ref: reference, archivingAt: "2026-01-01T00:00:00Z" };
-  assert.equal(projectQuery("a", new Set(["a"]), moves).where(item), false);
+  const index = categoryIndex({ categories: [{ id: "a" }], projectCategories: {} });
+  assert.equal(projectQuery("a", index, moves).where(item), false);
 });
 
 test("pinned rows come first, then newest created, then missing timestamps", () => {
@@ -93,53 +98,6 @@ test("pinned rows come first, then newest created, then missing timestamps", () 
   const older = { ref: ref("older"), createdAt: "2026-01-02" };
   const newer = { ref: ref("newer"), createdAt: "2026-01-03" };
   const idle = { ref: ref("idle"), createdAt: null };
-  const { orderBy } = projectQuery(null, new Set());
+  const { orderBy } = projectQuery(null, categoryIndex({ categories: [], projectCategories: {} }));
   assert.deepEqual([idle, older, newer, pinned].sort(orderBy), [pinned, newer, older, idle]);
-});
-
-test("drop targets are hit-tested from the element under the pointer", (t) => {
-  const scope = globalThis;
-  const previousWindow = scope.window;
-  const previousDocument = scope.document;
-  t.after(() => {
-    scope.window = previousWindow;
-    scope.document = previousDocument;
-  });
-  scope.window = {};
-  const header = { parentElement: null };
-  const child = { parentElement: header };
-  scope.document = { elementFromPoint: () => child };
-  const events = [];
-  bindDropTarget(
-    "web",
-    header,
-    true,
-    (active) => events.push(active),
-    () => events.push("drop"),
-  );
-  const hit = hitTestDropTarget(10, 20);
-  assert.equal(hit.node, header);
-  hit.highlight(true);
-  hit.drop();
-  assert.deepEqual(events, [true, "drop"]);
-  scope.document = { elementFromPoint: () => null };
-  assert.equal(hitTestDropTarget(10, 20), null);
-});
-
-test("a drop target registers highlight and drop callbacks", () => {
-  const header = {};
-  const events = [];
-  bindDropTarget(
-    "web",
-    header,
-    true,
-    (active) => events.push(active),
-    () => events.push("drop"),
-  );
-  header.__paseoDropTarget.highlight(true);
-  header.__paseoDropTarget.highlight(false);
-  header.__paseoDropTarget.drop();
-  assert.deepEqual(events, [true, false, "drop"]);
-  bindDropTarget("web", header, false, assert.fail, assert.fail);
-  assert.equal(header.__paseoDropTarget, null);
 });

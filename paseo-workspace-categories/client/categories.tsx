@@ -1,5 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { PanResponder, Pressable, ScrollView, Text, View } from "react-native";
+import {
+  DndContext,
+  MouseSensor,
+  TouchSensor,
+  pointerWithin,
+  useDraggable,
+  useDroppable,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { useEffect, useState, type Ref } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   useHosts,
   useProjects,
@@ -13,9 +24,18 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ProjectIcon, useToast } from "@getpaseo/plugin/client/ui";
 import { categorySettings, type Category } from "../shared/categories";
-import { CategoryDialog, WorkspaceDialog, type Edit, type WorkspaceMenu } from "./dialogs";
+import {
+  CategoryDialog,
+  MoveDialog,
+  WorkspaceDialog,
+  type Edit,
+  type WorkspaceMenu,
+} from "./dialogs";
 import {
   ArchiveWarningsError,
+  assignProject,
+  categoryIndex,
+  type CategoryIndex,
   collapseKey,
   layoutSettings,
   projectBadge,
@@ -25,15 +45,27 @@ import {
   relativeTime,
   sidebarMetrics,
   toggleCollapsed,
-  visibleProjects,
   workspaceHostLabel,
   workspaceTarget,
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { bindDropTarget, hasCoarsePointer, hitTestDropTarget, type DropTargetHit } from "./web";
+import { hasCoarsePointer } from "./web";
 
-type Drag = { reference: WorkspaceRef; from: string | null; target?: string | null };
+type ProjectMenu = { kind: "project"; reference: ProjectRef; name: string };
+
+function useRowDrag(reference: ProjectRef | WorkspaceRef | null, categoryId: string | null) {
+  const { setNodeRef, listeners, isDragging } = useDraggable({
+    // Overrides can put the same project header in multiple sections.
+    id: JSON.stringify([categoryId, reference?.kind, reference?.key]),
+    data: { reference },
+    disabled: !reference,
+  });
+  return {
+    props: { ref: setNodeRef as unknown as Ref<View>, ...listeners },
+    isDragging,
+  };
+}
 
 interface Tree extends ReturnType<typeof useSidebarState> {
   view: PluginSidebarViewProps;
@@ -43,13 +75,11 @@ interface Tree extends ReturnType<typeof useSidebarState> {
   toggle: (key: string) => Promise<boolean>;
   saving: boolean;
   uncategorizedName: string;
-  drag: Drag | null;
-  setDrag: (drag: Drag | null) => void;
-  showMenu: (menu: WorkspaceMenu) => void;
+  index: CategoryIndex;
+  showMenu: (menu: WorkspaceMenu | ProjectMenu) => void;
   archive: (reference: WorkspaceRef, force?: boolean) => Promise<void>;
   hostLabel: (hostId: string) => string | null;
   projects: readonly Group<ProjectRef>[];
-  occupied: ReadonlySet<string>;
 }
 
 const centered = { alignItems: "center", justifyContent: "center" } as const;
@@ -96,68 +126,11 @@ function WorkspaceRow({
   categoryId: string | null;
   tree: Tree;
 }) {
-  const suppressPress = useRef(false);
-  const treeRef = useRef(tree);
-  treeRef.current = tree;
   const workspace = useWorkspace(reference);
   const [hovered, setHovered] = useState(false);
-  const dragRef = useRef<{ started: boolean; active: DropTargetHit | null }>({
-    started: false,
-    active: null,
-  });
+  const drag = useRowDrag(reference, categoryId);
   const web = tree.view.layout.platform === "web";
   const touch = tree.metrics.touch || hasCoarsePointer();
-  const panResponder = useMemo(() => {
-    const clear = () => {
-      if (dragRef.current.active) dragRef.current.active.highlight(false);
-      dragRef.current.active = null;
-    };
-    const finish = () => {
-      clear();
-      if (dragRef.current.started) {
-        dragRef.current.started = false;
-        treeRef.current.setDrag(null);
-      }
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => treeRef.current.view.layout.platform === "web" && !touch,
-      onMoveShouldSetPanResponder: () => false,
-      onPanResponderGrant: () => {
-        dragRef.current.started = false;
-        dragRef.current.active = null;
-      },
-      onPanResponderMove: (event, gesture) => {
-        if (!dragRef.current.started) {
-          if (Math.hypot(gesture.dx, gesture.dy) < 6) return;
-          dragRef.current.started = true;
-          suppressPress.current = true;
-          treeRef.current.setDrag({ reference, from: categoryId });
-        }
-        const x = event.nativeEvent.pageX ?? gesture.moveX;
-        const y = event.nativeEvent.pageY ?? gesture.moveY;
-        const hit = hitTestDropTarget(x, y);
-        if (hit?.node !== dragRef.current.active?.node) {
-          clear();
-          dragRef.current.active = hit;
-          if (hit) hit.highlight(true);
-        }
-      },
-      onPanResponderRelease: (event, gesture) => {
-        const started = dragRef.current.started;
-        if (!started) {
-          if (workspace) treeRef.current.open(workspace);
-          return;
-        }
-        const x = event.nativeEvent.pageX ?? gesture.moveX;
-        const y = event.nativeEvent.pageY ?? gesture.moveY;
-        const hit = hitTestDropTarget(x, y);
-        finish();
-        if (hit) hit.drop();
-      },
-      onPanResponderTerminate: finish,
-      onPanResponderTerminationRequest: () => false,
-    });
-  }, [reference, categoryId, workspace, touch]);
   if (!workspace) return null;
   const { colors, metrics } = tree;
   const title = workspace.title ?? workspace.name;
@@ -168,9 +141,9 @@ function WorkspaceRow({
   const showArchive = hovered && !touch;
   const hostLabel = tree.hostLabel(reference.hostId);
   const target = workspaceTarget(title, hostLabel);
-  const usePressable = !web || touch;
-  const rowStyle = (pressed = false) => ({
+  const rowStyle = (pressed: boolean) => ({
     ...row,
+    opacity: drag.isDragging ? 0.5 : 1,
     minHeight: metrics.rowHeight,
     paddingVertical: metrics.rowPadding,
     paddingTop: metrics.rowPadding,
@@ -221,47 +194,20 @@ function WorkspaceRow({
       onPointerLeave={() => setHovered(false)}
       style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
     >
-      {!usePressable ? (
-        <View
-          {...panResponder.panHandlers}
-          aria-selected={selected}
-          accessibilityRole="button"
-          accessibilityState={{ selected }}
-          accessibilityLabel={label ? `${target}、${label}` : target}
-          accessibilityHint="ドラッグでカテゴリを移動"
-          style={rowStyle()}
-        >
-          {content}
-        </View>
-      ) : (
-        <Pressable
-          aria-selected={selected}
-          accessibilityRole="button"
-          accessibilityState={{ selected }}
-          hitSlop={{ top: 1, bottom: 1 }}
-          style={({ pressed }) => rowStyle(pressed)}
-          accessibilityLabel={label ? `${target}、${label}` : target}
-          accessibilityHint="長押しでカテゴリを移動"
-          onPointerDown={() => {
-            suppressPress.current = false;
-          }}
-          onPress={() => {
-            if (!suppressPress.current) tree.open(workspace);
-          }}
-          onLongPress={() => {
-            suppressPress.current = true;
-            tree.showMenu({ reference, kind: "move" });
-          }}
-          onTouchEnd={(event) => {
-            if (suppressPress.current) {
-              event.preventDefault();
-              suppressPress.current = false;
-            }
-          }}
-        >
-          {content}
-        </Pressable>
-      )}
+      <Pressable
+        {...drag.props}
+        aria-selected={selected}
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        hitSlop={{ top: 1, bottom: 1 }}
+        style={({ pressed }) => rowStyle(pressed)}
+        accessibilityLabel={label ? `${target}、${label}` : target}
+        accessibilityHint={web ? "ドラッグでカテゴリを移動" : "長押しでカテゴリを移動"}
+        onPress={() => tree.open(workspace)}
+        onLongPress={web ? undefined : () => tree.showMenu({ reference, kind: "move" })}
+      >
+        {content}
+      </Pressable>
       <View style={[horizontal, { position: "absolute", right: 2 }]}>
         {showArchive && (
           <Action
@@ -317,6 +263,8 @@ function Project({
   const key = collapseKey(categoryId, group.key);
   const expanded = !tree.collapsed.has(key);
   const { name, ref } = group;
+  const drag = useRowDrag(ref, categoryId);
+  const web = tree.view.layout.platform === "web";
   const showCreateRow = expanded && group.items.length === 0;
   const createLabel = `${name}でワークスペースを作成`;
   const chevronInset = 12 + metrics.chevronMargin;
@@ -328,6 +276,10 @@ function Project({
         style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
       >
         <Pressable
+          {...drag.props}
+          onLongPress={
+            !web && ref ? () => tree.showMenu({ kind: "project", reference: ref, name }) : undefined
+          }
           accessibilityRole="button"
           accessibilityLabel={name}
           accessibilityState={{ expanded }}
@@ -336,6 +288,7 @@ function Project({
           disabled={tree.saving}
           style={({ pressed }) => ({
             ...row,
+            opacity: drag.isDragging ? 0.5 : 1,
             minHeight: metrics.groupHeight,
             backgroundColor: pressed ? colors.selected : hovered ? colors.hover : undefined,
           })}
@@ -460,47 +413,30 @@ function Action({
 function Section({
   tree,
   category,
-  ids,
   edit,
 }: {
   tree: Tree;
   category: Category | null;
-  ids: Set<string>;
   edit: (edit: Edit) => void;
 }) {
-  const { view, colors, metrics, drag } = tree;
-  const toast = useToast();
+  const { view, colors, metrics } = tree;
   const [hovered, setHovered] = useState(false);
   const id = category?.id ?? null;
   const name = category?.name ?? tree.uncategorizedName;
-  const targeted = drag?.target === id;
+  const { setNodeRef, isOver: targeted } = useDroppable({ id: id ?? "" });
   const key = collapseKey(id);
   const expanded = !tree.collapsed.has(key);
-  const groups = useWorkspaces(projectQuery(id, ids, tree.moves));
-  const projects = sectionProjects(tree.projects, groups, tree.occupied, id);
+  const groups = useWorkspaces(projectQuery(id, tree.index, tree.moves));
+  const projects = sectionProjects(tree.projects, groups, tree.index, id);
   const detail = {
     color: colors.foregroundMuted,
     fontSize: view.theme.fontSize?.sm ?? 12,
     lineHeight: metrics.textLine,
   };
-  function highlight(active: boolean) {
-    if (drag && active !== targeted) tree.setDrag({ ...drag, target: active ? id : undefined });
-  }
-  async function drop() {
-    if (!drag) return;
-    tree.setDrag(null);
-    try {
-      await tree.perform(drag.reference, { kind: "move", id });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  }
   return (
     <View>
       <View
-        ref={(node) =>
-          bindDropTarget(view.layout.platform, node, !!drag && drag.from !== id, highlight, drop)
-        }
+        ref={setNodeRef as unknown as Ref<View>}
         style={[
           horizontal,
           {
@@ -621,10 +557,12 @@ export function Categories(view: PluginSidebarViewProps) {
   const hosts = useHosts();
   const toast = useToast();
   const projects = useProjects({ groupBy: (project) => project.displayName });
-  const occupied = useWorkspaces(visibleProjects);
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
+  );
   const [edit, setEdit] = useState<Edit | null>(null);
-  const [drag, setDrag] = useState<Drag | null>(null);
-  const [menu, setMenu] = useState<WorkspaceMenu | null>(null);
+  const [menu, setMenu] = useState<WorkspaceMenu | ProjectMenu | null>(null);
   const colors = sidebarColors(view.theme.colors);
   const { fontSize } = view.theme;
   const metrics = sidebarMetrics(
@@ -672,17 +610,31 @@ export function Categories(view: PluginSidebarViewProps) {
   if (layout.status !== "ready")
     return failure("折りたたみ状態を読み込めませんでした", layout.error, layout.reload);
   const { categories } = host.values;
-  const ids = new Set(categories.map((c) => c.id));
+  const index = categoryIndex(host.values);
+  const moveProject = (ref: ProjectRef, id: string | null) =>
+    host.save(assignProject(host.values, ref.key, id), host.revision);
+
+  async function drop({ active, over }: DragEndEvent) {
+    const reference: ProjectRef | WorkspaceRef | undefined = active.data.current?.reference;
+    if (!reference || !over || typeof over.id !== "string") return;
+    const id = over.id === "" ? null : over.id;
+    // Settings failures appear inline with a reload action for revision conflicts.
+    if (reference.kind === "project") return moveProject(reference, id);
+    try {
+      await state.perform(reference, { kind: "move", id });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   const tree: Tree = {
     ...state,
     view,
     colors,
     metrics,
-    drag,
-    setDrag,
+    index,
     showMenu: setMenu,
     projects,
-    occupied: new Set(occupied.map((group) => group.key)),
     hostLabel: (hostId) => workspaceHostLabel(hosts, hostId),
     async archive(reference, force) {
       setMenu(null);
@@ -704,7 +656,7 @@ export function Categories(view: PluginSidebarViewProps) {
       return layout.save({ collapsed }, layout.revision);
     },
   };
-  return (
+  const list = (
     <ScrollView
       style={{ flex: 1 }}
       showsVerticalScrollIndicator={false}
@@ -730,21 +682,19 @@ export function Categories(view: PluginSidebarViewProps) {
           onPress={() => setEdit({ kind: "add" })}
         />
       </View>
+      {host.saveError &&
+        !edit &&
+        !menu &&
+        failure("カテゴリを保存できませんでした", host.saveError, host.reload)}
       {layout.saveError &&
         failure("折りたたみ状態を保存できませんでした", layout.saveError, layout.reload)}
       {categories.length === 0 && (
         <Text style={[detail, { padding: 8 }]}>
-          ＋ でカテゴリを追加し、ワークスペースの ⋮ から「カテゴリへ移動」を選べます。
+          ＋ でカテゴリを追加し、プロジェクトやワークスペースを分類できます。
         </Text>
       )}
       {[...categories, null].map((category) => (
-        <Section
-          key={category?.id ?? ""}
-          tree={tree}
-          category={category}
-          ids={ids}
-          edit={setEdit}
-        />
+        <Section key={category?.id ?? ""} tree={tree} category={category} edit={setEdit} />
       ))}
       {edit && (
         <CategoryDialog
@@ -757,20 +707,44 @@ export function Categories(view: PluginSidebarViewProps) {
           }}
         />
       )}
-      {menu && (
-        <WorkspaceDialog
-          key={menu.reference.key}
-          menu={menu}
-          hostLabel={tree.hostLabel(menu.reference.hostId)}
-          archive={tree.archive}
-          uncategorizedName={tree.uncategorizedName}
-          categories={categories}
+      {menu?.kind === "project" ? (
+        <MoveDialog
           theme={view.theme}
-          moves={tree.moves}
-          perform={tree.perform}
+          target={workspaceTarget(menu.name, tree.hostLabel(menu.reference.hostId))}
+          categories={categories}
+          current={index.projectCategory(menu.reference)}
+          resetLabel={`${tree.uncategorizedName}にする`}
+          pending={host.saving}
+          error={host.saveError}
+          move={async (id) => {
+            if (await moveProject(menu.reference, id)) setMenu(null);
+          }}
           close={() => setMenu(null)}
         />
+      ) : (
+        menu && (
+          <WorkspaceDialog
+            index={index}
+            key={menu.reference.key}
+            menu={menu}
+            hostLabel={tree.hostLabel(menu.reference.hostId)}
+            archive={tree.archive}
+            uncategorizedName={tree.uncategorizedName}
+            categories={categories}
+            theme={view.theme}
+            moves={tree.moves}
+            perform={tree.perform}
+            close={() => setMenu(null)}
+          />
+        )
       )}
     </ScrollView>
+  );
+  return view.layout.platform === "web" ? (
+    <DndContext sensors={sensors} collisionDetection={pointerWithin} onDragEnd={drop}>
+      {list}
+    </DndContext>
+  ) : (
+    list
   );
 }
