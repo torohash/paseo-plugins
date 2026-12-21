@@ -21,7 +21,7 @@ import {
   type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ProjectIcon, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ProjectIcon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { categorySettings, type Category } from "../shared/categories";
 import {
   CategoryDialog,
@@ -729,6 +729,8 @@ export function Categories(view: PluginSidebarViewProps) {
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } }),
   );
   const [edit, setEdit] = useState<Edit | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [draftName, setDraftName] = useState("");
   const [menu, setMenu] = useState<WorkspaceMenu | ProjectMenu | null>(null);
   const colors = sidebarColors(view.theme.colors);
   const { fontSize } = view.theme;
@@ -840,6 +842,16 @@ export function Categories(view: PluginSidebarViewProps) {
       return layout.save({ ...layout.values, collapsed }, layout.revision);
     },
   };
+  async function addCategory(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed || host.status !== "ready") return;
+    const id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    if (await host.save({ ...host.values, categories: [...categories, { id, name: trimmed }] }, host.revision)) {
+      setAdding(false);
+      setDraftName("");
+    }
+  }
+
   const list = (
     <ScrollView
       style={{ flex: 1 }}
@@ -863,9 +875,71 @@ export function Categories(view: PluginSidebarViewProps) {
           name="Plus"
           tree={tree}
           label="カテゴリを追加"
-          onPress={() => setEdit({ kind: "add" })}
+          onPress={() => {
+            setEdit(null);
+            setAdding(true);
+          }}
         />
       </View>
+      {adding && (
+        <View style={[horizontal, { gap: 4, paddingHorizontal: 8, paddingVertical: 4 }]}>
+          <TextInput
+            autoFocus
+            accessibilityLabel="カテゴリ名"
+            placeholder="カテゴリ名"
+            placeholderTextColor={colors.quiet}
+            value={draftName}
+            onChangeText={setDraftName}
+            onSubmitEditing={() => void addCategory(draftName)}
+            onKeyPress={(event) => {
+              if (event.nativeEvent.key === "Escape") {
+                setAdding(false);
+                setDraftName("");
+              }
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: colors.foreground,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+              borderRadius: 6,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              fontSize: fontSize?.base ?? 14,
+            }}
+          />
+          <Pressable
+            accessibilityRole="button"
+            disabled={!draftName.trim() || host.saving}
+            onPress={() => void addCategory(draftName)}
+            style={({ pressed }) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 5,
+              borderRadius: 6,
+              backgroundColor: pressed ? colors.selected : colors.accent,
+            })}
+          >
+            <Text style={{ color: colors.accentForeground, fontSize: fontSize?.sm ?? 12 }}>追加</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              setAdding(false);
+              setDraftName("");
+            }}
+            style={({ pressed }) => ({
+              paddingHorizontal: 8,
+              paddingVertical: 5,
+              borderRadius: 6,
+              backgroundColor: pressed ? colors.selected : undefined,
+            })}
+          >
+            <Text style={{ color: colors.foregroundMuted, fontSize: fontSize?.sm ?? 12 }}>キャンセル</Text>
+          </Pressable>
+        </View>
+      )}
       {host.saveError &&
         !edit &&
         !menu &&

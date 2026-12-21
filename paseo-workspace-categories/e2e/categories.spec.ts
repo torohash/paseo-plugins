@@ -48,7 +48,7 @@ const transparent = "rgba(0, 0, 0, 0)";
 async function addCategory(page: Page, name: string) {
   await page.getByRole("button", { name: "カテゴリを追加" }).click();
   await page.getByRole("textbox", { name: "カテゴリ名" }).fill(name);
-  await page.getByRole("button", { name: "保存" }).click();
+  await page.getByRole("button", { name: "追加", exact: true }).click();
   await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
 }
 
@@ -534,8 +534,8 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
 
   await test.step("Add a category", async () => {
     await button("カテゴリを追加").click();
-    await categoryName.fill("Review");
-    await button("保存").click();
+    await page.getByRole("textbox", { name: "カテゴリ名" }).fill("Review");
+    await button("追加").click();
     await expect(category).toBeVisible();
     await expect(section("Review")).toContainText("ワークスペースがありません");
     expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
@@ -596,8 +596,8 @@ test.describe("touch sidebar", () => {
     const categoryName = page.getByRole("textbox", { name: "カテゴリ名" });
     const row = button("Drag me");
     await button("カテゴリを追加").tap();
-    await categoryName.fill("Changes");
-    await button("保存").tap();
+    await page.getByRole("textbox", { name: "カテゴリ名" }).fill("Changes");
+    await button("追加").tap();
     await expect(button("Changes")).toBeVisible();
     const categoryId = paseo.settings().categories[0].id;
 
