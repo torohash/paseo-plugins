@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Locator, type Page } from "@playwright/test";
 import { test } from "./paseo";
@@ -598,8 +598,151 @@ test("organize and archive a workspace in the categories sidebar", async ({ page
   });
 });
 
+test("right-click deletes a clean project and its workspaces but keeps its directory", async ({
+  page,
+  paseo,
+}) => {
+  const other = paseo.createProject("alpha", "Other");
+  const worktree = paseo.createWorktree("feature");
+  const { cwd } = paseo.workspace();
+  const button = await openSidebar(page, paseo.url);
+  await button("Drag me").click();
+  await expect(button("Drag me")).toHaveAttribute("aria-selected", "true");
+  await button("feature").click({ button: "right" });
+  await button("ピン留め").click();
+  await expect(button("example、feature")).toBeVisible();
+  await button("example").click({ button: "right" });
+  await button("プロジェクトを削除").click();
+  await expect(button("example")).toHaveCount(0);
+  await expect(button("Drag me")).toHaveCount(0);
+  await expect(button("example、feature")).toHaveCount(0);
+  await expect(button("ピン留め")).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(page).toHaveURL(/new/);
+  await expect(button("Other")).toBeVisible();
+  expect(paseo.projectIds()).toEqual([paseo.workspace(other.workspaceId).projectId]);
+  expect(paseo.workspace().archivedAt).toBeTruthy();
+  expect(paseo.workspace(worktree.workspaceId).archivedAt).toBeTruthy();
+  expect(existsSync(join(cwd, ".git"))).toBe(true);
+});
+
+test("deleting on a second host runs on that host and keeps the first project", async ({
+  page,
+  paseo,
+  remote,
+}) => {
+  const url = "https://git.example.invalid/team/shared.git";
+  paseo.createProject("shared", "Local checkout", url);
+  const shared = remote.createProject("shared", "Remote checkout", url);
+  const localProjects = paseo.projectIds();
+  const button = await openSidebar(page, paseo.url);
+  await button("Settings").click();
+  await page.getByRole("navigation", { name: "Settings" })
+    .getByRole("button", { name: "Hosts" }).click();
+  await button("Add host").click();
+  await button("Direct connection").click();
+  const { hostname, port } = new URL(remote.url);
+  await page.getByRole("textbox", { name: "Host", exact: true }).fill(hostname);
+  await page.getByRole("textbox", { name: "Port" }).fill(port);
+  await button("Connect").click();
+  await button("Allow").click();
+  await button("Back").click();
+  await expect(button("example")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Remote checkout/ })).toBeVisible();
+  await expect(button("shared")).toHaveCount(1);
+  await button("shared").click({ button: "right" });
+  await button("プロジェクトを削除").click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("削除するプロジェクトのホストを選択");
+  await dialog.getByRole("button", { name: new RegExp(remote.serverId) }).click();
+  await expect(page.getByRole("button", { name: /^Remote checkout/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /^Local checkout/ })).toBeVisible();
+  expect(remote.workspace(shared.workspaceId).archivedAt).toBeTruthy();
+  await button("remote").click({ button: "right" });
+  await button("プロジェクトを削除").click();
+  await expect(button("remote")).toHaveCount(0);
+  await expect(button("example")).toBeVisible();
+  expect(remote.projectIds()).toEqual([]);
+  expect(remote.workspace().archivedAt).toBeTruthy();
+  expect(paseo.projectIds()).toEqual(localProjects);
+  expect(paseo.workspace().archivedAt).toBeNull();
+});
+
+test("a failed project delete shows the error and allows a normal retry", async ({ page, paseo }) => {
+  const attempts: boolean[] = [];
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage((data) => {
+      if (typeof data === "string" && data.includes("plugin.rpc.invoke.request")) {
+        const { method, input, requestId } = JSON.parse(data).message;
+        if (method === "project.delete") {
+          attempts.push(input.force);
+          if (attempts.length === 1) {
+            socket.send(JSON.stringify({
+              type: "session",
+              message: { type: "rpc_error", payload: { requestId, error: "Project is busy" } },
+            }));
+            return;
+          }
+        }
+      }
+      server.send(data);
+    });
+  });
+  const button = await openSidebar(page, paseo.url);
+  await button("example").hover();
+  await button("exampleの操作").click();
+  await button("プロジェクトを削除").click();
+  await expect(page.getByRole("alert")).toContainText("Project is busy");
+  expect(paseo.workspace().archivedAt).toBeNull();
+  await button("プロジェクトを削除").click();
+  await expect(button("example")).toHaveCount(0);
+  expect(attempts).toEqual([false, false]);
+});
+
 test.describe("touch sidebar", () => {
   test.use({ hasTouch: true, colorScheme: "dark" });
+
+  test("project menu shows workspace warnings, cancels and deletes only after confirmation", async ({
+    page,
+    paseo,
+  }) => {
+    const dirty = paseo.createWorktree("dirty");
+    const file = join(dirty.cwd, "untracked.txt");
+    writeFileSync(file, "unsaved changes");
+    const { cwd, projectId } = paseo.workspace();
+    const button = await openSidebar(page, paseo.url);
+    await page.setViewportSize({ width: 480, height: 800 });
+    await button("Open menu").tap();
+    const dialog = page.getByRole("slider").filter({ has: button("キャンセル") });
+    async function requestDeletion() {
+      await button("exampleの操作").tap();
+      await button("プロジェクトを削除").tap();
+      await expect(dialog).toContainText("「example」を削除しますか？");
+      await expect(dialog).toContainText("dirty");
+      await expect(dialog).toContainText("1 file has uncommitted changes that will be deleted.");
+    }
+    await requestDeletion();
+    await button("キャンセル").tap();
+    await expect(dialog).toBeHidden();
+    await expect(button("example")).toBeVisible();
+    await expect(button("dirty")).toBeVisible();
+    expect(paseo.projectIds()).toEqual([projectId]);
+    expect(paseo.workspace().archivedAt).toBeNull();
+    expect(paseo.workspace(dirty.workspaceId).archivedAt).toBeNull();
+    expect(readFileSync(file, "utf8")).toBe("unsaved changes");
+
+    await requestDeletion();
+    await button("削除").tap();
+    await expect(dialog).toBeHidden();
+    await expect(button("example")).toHaveCount(0);
+    await expect(button("dirty")).toHaveCount(0);
+    await expect(button("Drag me")).toHaveCount(0);
+    expect(paseo.projectIds()).toEqual([]);
+    expect(paseo.workspace().archivedAt).toBeTruthy();
+    expect(paseo.workspace(dirty.workspaceId).archivedAt).toBeTruthy();
+    expect(existsSync(join(cwd, ".git"))).toBe(true);
+  });
 
   test("touch drags reorder workspaces and move a project and workspace into a category", async ({
     page,
@@ -1241,6 +1384,8 @@ test("hover ends after a click and Tab can reach the row menu and project creati
   await expect(project).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(button("exampleでワークスペースを作成")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(button("exampleの操作")).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(row).toBeFocused();
   await page.keyboard.press("Tab");
