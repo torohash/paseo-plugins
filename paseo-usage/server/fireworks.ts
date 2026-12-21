@@ -15,7 +15,9 @@ import {
 
 const GATEWAY = "https://api.fireworks.ai";
 const USER_AGENT = "paseo-usage";
-const TIMEOUT_MS = 15_000;
+const TIMEOUT_MS = 5_000;
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 250;
 const PLAN_LABELS: Record<string, string> = { PRO: "Pro", TEAMS: "Team", ENTERPRISE: "Enterprise" };
 const ENV_NAMES = ["FIREWORKS_NEXUS_API_KEY", "FIREWORKS_API_KEY"] as const;
 
@@ -147,15 +149,26 @@ export function fireworksNexusUsageSource(): UsageSourceRegistration {
       if (key === undefined) return { status: "unavailable", problem: { kind: "rejected", status: 401 } };
       const headers = { authorization: `Bearer ${key}`, accept: "application/json", "user-agent": USER_AGENT };
       const get = async (url: string): Promise<{ status: number; body: unknown; headers: Headers }> => {
-        const response = await fetch(`${GATEWAY}${url}`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
-        const text = await response.text();
-        let body: unknown;
-        try {
-          body = JSON.parse(text);
-        } catch {
-          body = undefined;
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+          try {
+            const response = await fetch(`${GATEWAY}${url}`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+            const text = await response.text();
+            let body: unknown;
+            try {
+              body = JSON.parse(text);
+            } catch {
+              body = undefined;
+            }
+            return { status: response.status, body, headers: response.headers };
+          } catch (error) {
+            lastError = error;
+            if (attempt < MAX_ATTEMPTS) {
+              await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS * attempt));
+            }
+          }
         }
-        return { status: response.status, body, headers: response.headers };
+        throw lastError;
       };
       const verify = await get("/verifyApiKey");
       if (verify.status === 401 || verify.status === 403) {
