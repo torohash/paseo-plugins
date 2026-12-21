@@ -3,11 +3,26 @@ import { join } from "node:path";
 import { expect, type Locator, type Page } from "@playwright/test";
 import { test } from "./paseo";
 
-async function center(locator: Locator) {
+async function bounds(locator: Locator) {
   await expect(locator).toBeVisible();
   const box = await locator.boundingBox();
   if (!box) throw new Error(`Missing bounds for ${locator}`);
+  return box;
+}
+
+async function center(locator: Locator) {
+  const box = await bounds(locator);
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+async function gap(first: Locator, second: Locator) {
+  // Wait for dnd-kit's shift animation before measuring the visible gap.
+  await second.hover({ trial: true });
+  const above = await bounds(first);
+  const below = await bounds(second);
+  const bottom = above.y + above.height;
+  expect(below.y).toBeGreaterThan(bottom);
+  return { x: above.x + above.width / 2, y: (bottom + below.y) / 2 };
 }
 
 async function openSidebar(page: Page, url: string) {
@@ -37,12 +52,17 @@ async function addCategory(page: Page, name: string) {
   await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
 }
 
-async function dragOver(page: Page, source: Locator, target: Locator, steps = 12) {
+async function dragTo(page: Page, source: Locator, end: { x: number; y: number }, steps = 12) {
   const start = await center(source);
-  const end = await center(target);
   await page.mouse.move(start.x, start.y);
   await page.mouse.down();
   await page.mouse.move(end.x, end.y, { steps });
+}
+
+async function dragOver(page: Page, source: Locator, target: Locator, steps = 12) {
+  // Wait for the source to settle after a previous drop.
+  await source.hover({ trial: true });
+  await dragTo(page, source, await center(target), steps);
 }
 
 async function expectDragging(row: Locator) {
@@ -149,11 +169,12 @@ test("releasing before the next drag frame uses the header under the mouse", asy
   // Electron can deliver the last movement and release in the same frame.
   const start = await center(project);
   const end = await center(review.getByText("Review"));
+  const outside = await center(button("カテゴリを追加"));
   await session.send("Input.dispatchMouseEvent", {
     type: "mousePressed", button: "left", buttons: 1, ...start,
   });
   await session.send("Input.dispatchMouseEvent", {
-    type: "mouseMoved", buttons: 1, x: end.x, y: end.y + 24,
+    type: "mouseMoved", buttons: 1, ...outside,
   });
   await expectDragging(project);
   await expect(review.locator("..")).toHaveCSS("background-color", transparent);
@@ -176,7 +197,8 @@ test("a visible header near the top of a scrolled list stays under the mouse", a
   await page.mouse.wheel(0, second.y - first.y);
   await expect.poll(async () => (await center(review)).y).toBeCloseTo(first.y, 0);
 
-  await dragOver(page, button("example"), review);
+  // Use the visible coordinates directly so Playwright does not scroll the source into view.
+  await dragTo(page, button("example"), await center(review));
   const title = await center(review.getByText("Review"));
   await page.mouse.move(title.x, title.y, { steps: 12 });
   await expect(review.locator("..")).not.toHaveCSS("background-color", transparent);
@@ -234,6 +256,157 @@ test("mouse drags move a project, override a workspace and clear both assignment
   await expect(row).toHaveAttribute("aria-selected", "true");
 });
 
+test("empty text, side padding and collapsed headers accept category moves", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  await addCategory(page, "Later");
+  const [review, later] = paseo.settings().categories;
+  const section = (name: string) => button(name).locator("../..");
+  const row = button("Drag me");
+  const project = button("example");
+
+  await button("Later").click();
+  await expect(button("Later")).toHaveAttribute("aria-expanded", "false");
+  await dragToHeader(page, row, button("Later"));
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(later.id);
+  await page.reload();
+  await expect(button("Later")).toHaveAttribute("aria-expanded", "false");
+  await expect(row).toHaveCount(0);
+  await button("Later").click();
+  await expect(section("Later").locator(row)).toBeVisible();
+
+  await dragOver(page, row, section("Review").getByText("ワークスペースがありません"), 1);
+  await expectDragging(row);
+  await expect(button("Review").locator("..")).not.toHaveCSS("background-color", transparent);
+  await expect(section("Review")).toHaveCSS("outline-width", "2px");
+  await page.mouse.up();
+  await expect(section("Review").locator(row)).toBeVisible();
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(review.id);
+
+  const empty = await bounds(section("Later"));
+  await dragTo(page, section("未分類").locator(project), {
+    x: empty.x + 4, y: empty.y + empty.height - 4,
+  });
+  await expect(button("Later").locator("..")).not.toHaveCSS("background-color", transparent);
+  await expect(section("Review")).toHaveCSS("outline-width", "0px");
+  await page.mouse.up();
+  await expect(section("Later").locator(project)).toBeVisible();
+  await expect.poll(() => Object.values(paseo.settings().projectCategories)).toEqual([later.id]);
+  await expect(section("Review").locator(row)).toBeVisible();
+});
+
+test("another category's project and workspace rows accept moves without reparenting", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createProject("alpha", "Other");
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  const [review] = paseo.settings().categories;
+  const header = button("Review").locator("..");
+  const target = button("Review").locator("../..");
+  const row = button("Drag me");
+  await dragToHeader(page, button("alpha"), button("Review"));
+  await expect(target.locator(button("Other"))).toBeVisible();
+
+  await dragOver(page, row, button("alpha"));
+  await expect(header).not.toHaveCSS("background-color", transparent);
+  await page.mouse.up();
+  await expect(target.locator(row)).toBeVisible();
+  await expect(target.locator(button("example"))).toBeVisible();
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(review.id);
+  expect(Object.values(paseo.settings().projectCategories)).toEqual([review.id]);
+
+  const home = button("未分類").locator("../..").locator(button("example"));
+  await dragToHeader(page, row, button("未分類"));
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+  // Removing the override slides the other project up.
+  await button("Other").hover({ trial: true });
+  await dragOver(page, row, button("Other"));
+  await expect(header).not.toHaveCSS("background-color", transparent);
+  await expect(page.getByTestId("category-insertion-line")).toHaveCount(0);
+  await page.mouse.up();
+  await expect(target.locator(row)).toBeVisible();
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(review.id);
+
+  await dragOver(page, home, button("Other"));
+  await expectDragging(home);
+  await expect(header).not.toHaveCSS("background-color", transparent);
+  await page.mouse.up();
+  await expect.poll(() => Object.values(paseo.settings().projectCategories)).toEqual([
+    review.id, review.id,
+  ]);
+  await expect(home).toHaveCount(0);
+  await expect(target.locator(button("example"))).toHaveCount(1);
+  expect(paseo.workspace().metadata.workspaceCategory).toBe(review.id);
+});
+
+test("a project dropped between projects in another category keeps its position on reload", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createProject("alpha", "First");
+  paseo.createProject("bravo", "Second");
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  const [review] = paseo.settings().categories;
+  const target = button("Review");
+  const project = button("example");
+  await dragToHeader(page, button("alpha"), target);
+  await dragToHeader(page, button("bravo"), target);
+  await expect(target.locator("../..").locator(button("bravo"))).toBeVisible();
+
+  const position = await gap(button("First"), button("bravo"));
+  await dragTo(page, project, position);
+  await expectDragging(project);
+  await expect(target.locator("..")).not.toHaveCSS("background-color", transparent);
+  const line = await center(page.getByTestId("category-insertion-line"));
+  expect(Math.abs(line.y - position.y)).toBeLessThanOrEqual(1);
+  await page.mouse.up();
+  await expect.poll(() => Object.values(paseo.settings().projectCategories)).toEqual([
+    review.id, review.id, review.id,
+  ]);
+  // Host assignment is saved first. Sorting is enabled again after the device order is saved.
+  await expect(target.locator("../..").locator(project)).toBeEnabled();
+  await expectAbove(button("Drag me"), button("bravo"));
+  await page.reload();
+  await expectAbove(button("First"), project);
+  await expectAbove(button("Drag me"), button("bravo"));
+  expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
+});
+
+test("a workspace dropped between overrides of its project moves and keeps its position", async ({
+  page,
+  paseo,
+}) => {
+  paseo.createWorktree("older");
+  paseo.createWorktree("newer");
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  const [review] = paseo.settings().categories;
+  const target = button("Review");
+  const row = button("Drag me");
+  await dragToHeader(page, button("older"), target);
+  await dragToHeader(page, button("newer"), target);
+  await expect(target.locator("../..").locator(button("newer"))).toBeVisible();
+
+  const position = await gap(button("newer"), button("older"));
+  await dragTo(page, row, position);
+  await expectDragging(row);
+  await expect(target.locator("..")).not.toHaveCSS("background-color", transparent);
+  const line = page.getByTestId("category-insertion-line");
+  expect((await center(line)).y).toBeCloseTo(position.y, 0);
+  await page.mouse.up();
+  await expect(line).toHaveCount(0);
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(review.id);
+  await expect(target.locator("../..").locator(button("example"))).toBeEnabled();
+  await expectAbove(row, button("older"));
+  await page.reload();
+  await expectAbove(button("newer"), row);
+  await expectAbove(row, button("older"));
+  expect(paseo.settings().projectCategories).toEqual({});
+});
+
 test("workspace follows the pointer, shifts siblings and retains its order across moves and reloads", async ({
   page,
   paseo,
@@ -255,7 +428,8 @@ test("workspace follows the pointer, shifts siblings and retains its order acros
   await expectAbove(older, newer);
   await expect(older).toHaveAttribute("aria-selected", "false");
   expect(paseo.workspace().metadata.workspaceCategory).toBeUndefined();
-  await button("example").click();
+  // dnd-kit suppresses clicks for 50 ms after a drop. Give the next press a real duration.
+  await button("example").click({ delay: 60 });
   await expect(older).toHaveCount(0);
   await page.reload();
   await expect(button("example")).toHaveAttribute("aria-expanded", "false");
@@ -279,13 +453,9 @@ test("dropping into the gap between two rows inserts there without changing cate
   paseo.createWorktree("top");
   const button = await openSidebar(page, paseo.url);
   const row = button("Drag me");
-  const start = await center(row);
-  const first = await center(button("top"));
-  const second = await center(button("middle"));
-  await page.mouse.move(start.x, start.y);
-  await page.mouse.down();
-  await page.mouse.move(first.x, (first.y + second.y) / 2, { steps: 8 });
+  await dragTo(page, row, await gap(button("top"), button("middle")), 8);
   await expectDragging(row);
+  await expect(button("未分類").locator("..")).toHaveCSS("background-color", transparent);
   await page.mouse.up();
   await page.reload();
   await expectAbove(button("top"), row);

@@ -7,12 +7,7 @@ import {
   useSensors,
   type DragEndEvent,
 } from "@dnd-kit/core";
-import {
-  arrayMove,
-  SortableContext,
-  useSortable,
-  verticalListSortingStrategy,
-} from "@dnd-kit/sortable";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { memo, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
@@ -42,23 +37,26 @@ import {
   type CategoryIndex,
   collapseKey,
   displayIndicator,
+  type DropTarget,
   layoutSettings,
   type Layout,
   orderedRows,
+  orderForDrop,
   projectBadge,
   projectQuery,
   type ProjectGroup,
+  type RowData,
   sectionProjects,
   relativeTime,
-  saveOrder,
   sidebarMetrics,
+  type SortableSlot,
   toggleCollapsed,
   workspaceHostLabel,
   workspaceTarget,
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { hasCoarsePointer, rowCollision, RowMouseSensor, type DropTarget } from "./web";
+import { hasCoarsePointer, rowCollision, RowMouseSensor } from "./web";
 
 type ProjectMenu = { kind: "project"; reference: ProjectRef; name: string };
 
@@ -66,14 +64,6 @@ type Drag = {
   handle: { ref: Ref<View> };
   isDragging: boolean;
 };
-
-interface RowData {
-  reference: ProjectRef | WorkspaceRef | null;
-  categoryId: string | null;
-  scope: string;
-  keys: string[];
-  gap: number;
-}
 
 function SortableRow({
   id,
@@ -110,7 +100,7 @@ function SortableRow({
     borderRadius: 8,
     boxShadow: isDragging ? `0 3px 8px ${colors.border}, 0 0 0 1px ${colors.border}` : undefined,
     zIndex: isDragging ? 1000 : 1,
-    pointerEvents: drag.activeIndex >= 0 ? "none" : "auto",
+    pointerEvents: drag.activeIndex >= 0 ? "none" : undefined,
   } as const;
   return (
     <View
@@ -152,7 +142,14 @@ function SortableRows<T extends ProjectGroup | WorkspaceRef>({
         <SortableRow
           key={item.key}
           id={ids[i]}
-          data={{ reference: "ref" in item ? item.ref : item, categoryId, scope, keys, gap }}
+          data={{
+            reference: "ref" in item ? item.ref : item,
+            categoryId,
+            projectKey,
+            scope,
+            keys,
+            gap,
+          }}
           colors={tree.colors}
         >
           {(drag) => children(item, drag)}
@@ -526,7 +523,8 @@ function Section({
   const [hovered, setHovered] = useState(false);
   const id = category?.id ?? null;
   const name = category?.name ?? tree.uncategorizedName;
-  const { setNodeRef } = useDroppable({ id: id ?? "", data: { categoryId: id } });
+  const header = useRef<View>(null);
+  const { setNodeRef } = useDroppable({ id: id ?? "", data: { categoryId: id, header } });
   const { active, collisions } = useDndContext();
   const target: DropTarget | undefined = collisions?.[0]?.data?.target;
   const targeted = target?.kind === "category" && target.id === id;
@@ -538,20 +536,25 @@ function Section({
     lineHeight: metrics.textLine,
   };
   return (
-    <View style={{ zIndex: active?.data.current?.categoryId === id ? 1 : 0 }}>
+    <View
+      ref={setNodeRef as unknown as Ref<View>}
+      style={{
+        marginHorizontal: -8,
+        zIndex: active?.data.current?.categoryId === id ? 1 : 0,
+        outlineWidth: targeted ? 2 : 0,
+        outlineStyle: "solid",
+        outlineOffset: -2,
+        outlineColor: colors.accent,
+      }}
+    >
       <View
-        ref={setNodeRef as unknown as Ref<View>}
+        ref={header}
         style={[
           horizontal,
           {
-            marginHorizontal: -8,
             paddingRight: metrics.touch ? 0 : 10,
             borderTopWidth: metrics.touch ? 0 : 1,
             borderTopColor: targeted ? colors.accent : colors.border,
-            outlineWidth: targeted ? 2 : 0,
-            outlineStyle: "solid",
-            outlineOffset: -2,
-            outlineColor: colors.accent,
             backgroundColor: targeted ? colors.selected : undefined,
             marginBottom: expanded ? 0 : metrics.foldedTail,
           },
@@ -620,7 +623,7 @@ function Section({
   );
 }
 
-// Header hit-testing updates on every pointer move. Keep list and slot identities
+// Hit-testing updates on every pointer move. Keep list and slot identities
 // stable while dnd-kit animates the change of position.
 const SectionProjects = memo(function SectionProjects({
   tree,
@@ -632,7 +635,7 @@ const SectionProjects = memo(function SectionProjects({
   const groups = useWorkspaces(projectQuery(id, tree.index, tree.moves));
   const projects = sectionProjects(tree.projects, groups, tree.index, id);
   return (
-    <View style={{ paddingTop: tree.metrics.groupLead }}>
+    <View style={{ paddingTop: tree.metrics.groupLead, paddingHorizontal: 8 }}>
       {projects.length === 0 && (
         <Text
           style={{
@@ -652,6 +655,36 @@ const SectionProjects = memo(function SectionProjects({
     </View>
   );
 });
+
+// Keep the line behind the dragged text, with its ends visible above the block.
+function InsertionLine({ color }: { color: string }) {
+  const { collisions } = useDndContext();
+  const target: DropTarget | undefined = collisions?.[0]?.data?.target;
+  if (target?.kind !== "category" || !target.insert) return null;
+  const { top } = target.insert;
+  const position = { position: "absolute", pointerEvents: "none", left: 0, right: 0 } as const;
+  return (
+    <>
+      <View
+        testID="category-insertion-line"
+        style={{ ...position, top: top - 1, height: 2, backgroundColor: color }}
+      />
+      <View
+        style={{
+          ...position,
+          top: top - 5,
+          borderWidth: 5,
+          borderLeftWidth: 12,
+          borderRightWidth: 12,
+          borderColor: "transparent",
+          borderLeftColor: color,
+          borderRightColor: color,
+          zIndex: 2,
+        }}
+      />
+    </>
+  );
+}
 
 function Loading({ color }: { color: string }) {
   const bar = { backgroundColor: color, borderRadius: 2, height: 12 };
@@ -747,27 +780,28 @@ export function Categories(view: PluginSidebarViewProps) {
     host.save(assignProject(host.values, ref.key, id), host.revision);
 
   const drop = async ({ active, activatorEvent, collisions }: DragEndEvent) => {
-    const source = active.data.current;
-    const reference: ProjectRef | WorkspaceRef | undefined = source?.reference;
+    const source = active.data.current as SortableSlot;
     const target: DropTarget | undefined =
       activatorEvent.type === "mousedown" ? releaseTarget.current : collisions?.[0]?.data?.target;
-    if (!source || !reference || !target) return;
-    if (target.kind === "row") {
-      if (active.id === target.id) return;
-      const keys = arrayMove<string>(source.keys, source.sortable.index, target.index);
-      const next = saveOrder(layout.values, source.scope, keys);
-      setPendingOrder(next.order);
-      const saved = await layout.save(next, layout.revision);
-      setPendingOrder(undefined);
-      return saved;
-    }
-    const { id } = target;
-    // Settings failures appear inline with a reload action for revision conflicts.
-    if (reference.kind === "project") return moveProject(reference, id);
+    if (!source?.reference || !target) return;
+    const { reference } = source;
+    const next = orderForDrop(layout.values, source, target);
+    if (next) setPendingOrder(next.order);
     try {
-      await state.perform(reference, { kind: "move", id });
+      if (target.kind === "category") {
+        if (reference.kind === "project") {
+          if (!(await moveProject(reference, target.id))) return;
+        } else {
+          await state.perform(reference, { kind: "move", id: target.id });
+        }
+      }
+      // Only persist the new position after a successful category move.
+      // Settings failures appear inline with a reload action for revision conflicts.
+      if (next) return await layout.save(next, layout.revision);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (next) setPendingOrder(undefined);
     }
   };
 
@@ -793,7 +827,7 @@ export function Categories(view: PluginSidebarViewProps) {
       }
     },
     uncategorizedName: host.values.uncategorizedName,
-    saving: layout.saving,
+    saving: layout.saving || !!pendingOrder,
     order: pendingOrder ?? layout.values.order,
     collapsed: new Set(layout.values.collapsed),
     toggle(key) {
@@ -841,6 +875,7 @@ export function Categories(view: PluginSidebarViewProps) {
       {[...categories, null].map((category) => (
         <Section key={category?.id ?? ""} tree={tree} category={category} edit={setEdit} />
       ))}
+      <InsertionLine color={colors.accent} />
       {edit && (
         <CategoryDialog
           edit={edit}
