@@ -1,4 +1,8 @@
-import { defineSettings, type PluginWorkspaceSnapshot } from "@getpaseo/plugin";
+import {
+  defineSettings,
+  type PluginWorkspaceSnapshot,
+  type WorkspaceIndicator,
+} from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const layoutSettings = defineSettings({
@@ -8,11 +12,27 @@ export const layoutSettings = defineSettings({
   schema: z.object({ collapsed: z.array(z.string()).default([]) }),
 });
 
-export function projectQuery(categoryId: string | null, categoryIds: ReadonlySet<string>) {
+export type Moves = ReadonlyMap<string, string | null>;
+
+export function workspaceCategory(
+  workspace: PluginWorkspaceSnapshot,
+  ids: ReadonlySet<string>,
+  moves?: Moves,
+) {
+  const id = moves?.has(workspace.ref.key)
+    ? moves.get(workspace.ref.key)
+    : workspace.metadata.workspaceCategory;
+  return typeof id === "string" && ids.has(id) ? id : null;
+}
+
+export function projectQuery(
+  categoryId: string | null,
+  categoryIds: ReadonlySet<string>,
+  moves?: Moves,
+) {
   return {
     where(workspace: PluginWorkspaceSnapshot) {
-      const id = workspace.metadata.workspaceCategory;
-      return categoryId === (typeof id === "string" && categoryIds.has(id) ? id : null);
+      return categoryId === workspaceCategory(workspace, categoryIds, moves);
     },
     groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
     orderBy: ["statusEnteredAt", "desc"] as const,
@@ -32,5 +52,74 @@ export function relativeTime(date: string, now: number) {
   if (minutes < 1) return "now";
   if (minutes < 60) return `${minutes}m`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
-  return `${Math.floor(minutes / 1440)}d`;
+  if (minutes < 7 * 1440) return `${Math.floor(minutes / 1440)}d`;
+  const day = new Date(date);
+  return `${day.toLocaleDateString("en-US", { month: "short" })} ${day.getDate()}`;
+}
+
+export interface Opening {
+  from: string | undefined;
+  target: string;
+}
+
+export function selectedWorkspace(active: string | undefined, opening?: Opening) {
+  return opening && active === opening.from ? opening.target : active;
+}
+
+export function canReview(workspace: PluginWorkspaceSnapshot) {
+  return workspace.indicator === "attention" || workspace.indicator === "failed";
+}
+
+// A new turn on the same workspace must be able to request attention again.
+export function reviewKey(workspace: PluginWorkspaceSnapshot) {
+  return JSON.stringify([
+    workspace.ref.key,
+    workspace.indicator,
+    workspace.statusEnteredAt,
+    workspace.lastPromptAt,
+  ]);
+}
+
+export function displayIndicator(
+  workspace: PluginWorkspaceSnapshot,
+  reviewed: ReadonlySet<string>,
+) {
+  return canReview(workspace) && reviewed.has(reviewKey(workspace)) ? "done" : workspace.indicator;
+}
+
+const priority: WorkspaceIndicator[] = ["needs_input", "failed", "running", "waiting", "attention"];
+
+export function projectBadge(indicators: readonly string[]) {
+  return priority.find((indicator) => indicators.includes(indicator)) ?? null;
+}
+
+export function sidebarMetrics(base: number, compact: boolean, native: boolean) {
+  const touch = compact || native;
+  const scale = Math.max(1, base / (native ? 15 : 14));
+  const px = (value: number) => Math.round(value * scale);
+  const icon = touch ? 20 : 16;
+  const chevron = touch ? 18 : 14;
+  const groupHeight = px(touch ? 44 : 30);
+  const sectionBottom = px(touch ? 4 : 8);
+  return {
+    touch,
+    icon,
+    chevron,
+    actionSize: touch ? 44 : 24,
+    chevronMargin: 2 - chevron / 2,
+    timeMargin: 2 - chevron / 4 - 0.5,
+    rowHeight: px(touch ? 44 : 36),
+    rowPadding: px(8),
+    titleLine: px(20),
+    itemGap: px(2),
+    textLine: px(16),
+    groupFont: px(13),
+    groupHeight,
+    groupPadding: px(14),
+    sectionTop: px(touch ? 16 : 8),
+    sectionBottom,
+    foldedTail: touch ? px(12) : 0,
+    // Measure from title ink to the first project icon, including its inset.
+    groupLead: px(touch ? 16 : 21) - sectionBottom - (groupHeight - icon) / 2,
+  };
 }
