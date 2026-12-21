@@ -27,13 +27,14 @@ import { categorySettings, type Category } from "../shared/categories";
 import {
   CategoryDialog,
   MoveDialog,
-  OptionsDialog,
+  ProjectDialog,
   DisplayDialog,
   ArchiveDialog,
   WorkspaceDialog,
   type Edit,
   type WorkspaceMenu,
 } from "./dialogs";
+import { deleteProject } from "./project-delete";
 import {
   ArchiveWarningsError,
   assignProject,
@@ -320,6 +321,7 @@ function Project({
   const badge =
     ref && collapsed ? projectBadge(group.items.map((w) => tree.statuses.get(w.key)!)) : null;
   const hover = hovered && !drag?.isDragging && !tree.menuOpen;
+  const showActions = canCreate && (hover || tree.touch || focus);
   const press = useRowPress(tree.dragged, () => {
     revealing.current = collapsed;
     tree.toggle(group.fold);
@@ -336,7 +338,7 @@ function Project({
       color={inline ? colors.quiet : colors.foregroundMuted}
     />
   );
-  const menu = (anchor: MenuAnchor) => tree.showMenu({ kind: "project", group, anchor });
+  const menu = (anchor?: MenuAnchor) => tree.showMenu({ kind: "project", group, anchor });
   return (
     <View
       ref={block}
@@ -407,7 +409,7 @@ function Project({
                       gap: 8,
                       flex: 1,
                       minWidth: 0,
-                      marginRight: canCreate ? metrics.actionSize + 2 : 0,
+                      marginRight: showActions ? metrics.actionSize * (ref ? 2 : 1) + 2 : 0,
                     },
                   ]}
                 >
@@ -431,9 +433,10 @@ function Project({
             )}
           </Pressable>
         </View>
-        {canCreate && (hover || tree.touch || focus) && (
+        {showActions && (
           <View
             style={{
+              ...horizontal,
               position: "absolute",
               right: inline
                 ? 14 - metrics.actionSize / 2
@@ -446,6 +449,17 @@ function Project({
               tree={tree}
               onPress={create}
             />
+            {ref && (
+              <Action
+                name="EllipsisVertical"
+                label={
+                  workspaceTarget(name, group.projects ? null : tree.hostLabel(ref.hostId)) +
+                  "の操作"
+                }
+                tree={tree}
+                onPress={menu}
+              />
+            )}
           </View>
         )}
       </View>
@@ -948,11 +962,42 @@ function Sidebar({
       }),
     );
     setWarnings(confirm);
+    deselectArchived(archived);
+  }
+
+  function deselectArchived(archived: Set<string>) {
     setSelection((s) => {
       if (!s) return;
       const keys = new Set([...s.keys].filter((key) => !archived.has(key)));
       return keys.size ? { ...s, keys, base: undefined } : undefined;
     });
+  }
+
+  async function removeProject(project: ProjectRef, force: boolean) {
+    const { hostId } = project;
+    const result = await deleteProject(project, force);
+    const rows = list.workspaces.filter((w) => w.hostId === hostId);
+    if (result.removedWorkspaceIds?.length) {
+      const removed = new Set(result.removedWorkspaceIds);
+      const keys = new Set(rows.filter((w) => removed.has(w.id)).map((w) => w.key));
+      deselectArchived(keys);
+      // A late warning can follow a partial archive. Keep the compact sidebar open to confirm.
+      if (!("blocked" in result) && active.current && keys.has(active.current))
+        tree.navigate("new");
+    }
+    if ("blocked" in result) {
+      const messages = result.blocked.flatMap(({ workspaceId, warnings }) => {
+        const ref = rows.find((w) => w.id === workspaceId);
+        const name = ref && details.workspace(ref)?.name;
+        return warnings.map(
+          ({ message, plugin }) =>
+            `${name ?? workspaceId} — ${plugin ? plugin.name + " — " : ""}${message}`,
+        );
+      });
+      if (result.removedWorkspaceIds?.length)
+        messages.unshift(result.removedWorkspaceIds.length + " 件はすでにアーカイブされました。");
+      return messages;
+    }
   }
   const moveProject = async (refs: readonly ProjectRef[], id: string | null) => {
     const normalized = [...normalizeFolds(layout.collapsed, index, list.allProjects)];
@@ -1317,29 +1362,20 @@ function Sidebar({
       {group &&
         project &&
         (menu?.kind === "project" ? (
-          <OptionsDialog
+          <ProjectDialog
             theme={view.theme}
-            title="プロジェクトの操作"
+            name={group.name}
+            project={project}
+            projects={group.projects}
+            hostLabel={tree.hostLabel}
             anchor={menu.anchor}
             close={close}
-            target={workspaceTarget(group.name, tree.hostLabel(project.hostId))}
-            pending={false}
-            error={null}
-            options={[
-              {
-                title: "新規ワークスペース",
-                icon: "Plus",
-                onPress: () => {
-                  close();
-                  view.navigation.openProject(project);
-                },
-              },
-              {
-                title: "カテゴリへ移動",
-                icon: "FolderInput",
-                onPress: () => setMenu({ kind: "moveProject", group }),
-              },
-            ]}
+            create={() => {
+              close();
+              view.navigation.openProject(project);
+            }}
+            move={() => setMenu({ kind: "moveProject", group })}
+            remove={removeProject}
           />
         ) : (
           <MoveDialog

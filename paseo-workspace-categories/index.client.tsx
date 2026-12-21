@@ -1,5 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { Categories } from "./client/categories";
+import { registerProjectDeletion } from "./client/project-delete";
 import { navigationModifier } from "./client/web";
 
 export default function contribute(client: PluginClientContext) {
@@ -27,6 +28,7 @@ export default function contribute(client: PluginClientContext) {
     "selection",
   );
   bind("cancel-selection", "選択を終了", "Escape", "selection");
+  stops.push(registerProjectDeletion(client));
   return async () => {
     for (const stop of stops.reverse()) await stop();
   };

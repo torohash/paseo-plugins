@@ -176,6 +176,101 @@ export function CategoryDialog({
   );
 }
 
+export function ProjectDialog({
+  theme,
+  name,
+  project,
+  projects,
+  hostLabel,
+  anchor,
+  create,
+  move,
+  remove,
+  close,
+}: DialogProps & {
+  name: string;
+  project: ProjectRef;
+  projects?: readonly ProjectRef[];
+  hostLabel: (hostId: string) => string | null;
+  anchor?: MenuAnchor;
+  create: () => void;
+  move: () => void;
+  remove: (ref: ProjectRef, force: boolean) => Promise<string[] | undefined>;
+}) {
+  const [chooseHost, setChooseHost] = useState(false);
+  const [confirmation, setConfirmation] = useState<{ ref: ProjectRef; warnings: string[] }>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const target = (ref: ProjectRef) => workspaceTarget(name, hostLabel(ref.hostId));
+  async function run(ref: ProjectRef, force = false) {
+    if (pending) return;
+    setPending(true);
+    setError(null);
+    try {
+      const warnings = await remove(ref, force);
+      if (warnings) setConfirmation({ ref, warnings });
+      else close();
+    } catch (error) {
+      setConfirmation(undefined);
+      const reason = error instanceof Error ? error.message : String(error);
+      setError(`プロジェクトを削除できませんでした。\n${reason}`);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const dialog = { theme, close, pending, error };
+  if (confirmation) {
+    return (
+      <EditDialog
+        {...dialog}
+        title="プロジェクトを削除"
+        label="プロジェクト名"
+        initialName=""
+        confirmation={{
+          message: `「${target(confirmation.ref)}」を削除しますか？配下のワークスペースはすべてアーカイブされ、プロジェクトのディレクトリは残ります。`,
+          button: pending ? "削除中…" : "削除",
+          warnings: confirmation.warnings,
+        }}
+        save={() => run(confirmation.ref, true)}
+      />
+    );
+  }
+  if (chooseHost && projects) {
+    return (
+      <OptionsDialog
+        {...dialog}
+        title="削除するプロジェクトのホストを選択"
+        target={name}
+        options={projects.map((ref) => ({
+          key: ref.key,
+          title: hostLabel(ref.hostId) ?? ref.hostId,
+          icon: "Server",
+          onPress: () => run(ref),
+        }))}
+      />
+    );
+  }
+  return (
+    <OptionsDialog
+      {...dialog}
+      title="プロジェクトの操作"
+      target={projects ? name : target(project)}
+      anchor={anchor}
+      options={[
+        { title: "新規ワークスペース", icon: "Plus", onPress: create },
+        { title: "カテゴリへ移動", icon: "FolderInput", onPress: move },
+        {
+          title: pending ? "削除中…" : "プロジェクトを削除",
+          icon: "Trash2",
+          destructive: true,
+          onPress: () => (projects ? setChooseHost(true) : run(project)),
+        },
+      ]}
+    />
+  );
+}
+
 export type WorkspaceMenu = { reference: WorkspaceRef; kind: "menu" | "move"; anchor?: MenuAnchor };
 
 export function WorkspaceDialog({
@@ -417,6 +512,7 @@ export function OptionsDialog({
     title: string;
     icon?: string;
     selected?: boolean;
+    destructive?: boolean;
     onPress: () => void;
   }[];
 }) {
@@ -436,7 +532,7 @@ export function OptionsDialog({
         </Text>
       )}
       {children}
-      {options.map(({ key, title, icon, selected, onPress }, i) => (
+      {options.map(({ key, title, icon, selected, destructive, onPress }, i) => (
         <Pressable
           key={key ?? title}
           ref={(node) => {
@@ -463,8 +559,16 @@ export function OptionsDialog({
               pressed || selected || highlight === (key ?? title) ? colors.surface2 : undefined,
           })}
         >
-          {icon && <Icon name={icon} color={colors.foregroundMuted} size={16} />}
-          <Text style={{ ...text, flex: 1 }}>{title}</Text>
+          {icon && (
+            <Icon
+              name={icon}
+              color={destructive ? colors.statusDanger : colors.foregroundMuted}
+              size={16}
+            />
+          )}
+          <Text style={{ ...text, flex: 1, color: destructive ? colors.statusDanger : text.color }}>
+            {title}
+          </Text>
           {selected && <Icon name="Check" color={colors.accent} size={16} />}
         </Pressable>
       ))}
