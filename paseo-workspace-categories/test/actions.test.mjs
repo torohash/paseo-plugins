@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { applyWorkspaceAction, projectQuery } from "../client/model.ts";
-import { bindDragSource, bindDropTarget } from "../client/web.ts";
+import { bindDropTarget, hitTestDropTarget } from "../client/web.ts";
 
 const reference = { key: "second:w", id: "w", hostId: "second" };
 
@@ -57,7 +57,7 @@ test("pinned rows come first, then recent activity, then missing timestamps", ()
   assert.deepEqual([idle, older, newer, pinned].sort(orderBy), [pinned, newer, older, idle]);
 });
 
-test("a web row drags with pointer events and drops on a registered target", (t) => {
+test("drop targets are hit-tested from the element under the pointer", (t) => {
   const scope = globalThis;
   const previousWindow = scope.window;
   const previousDocument = scope.document;
@@ -65,94 +65,26 @@ test("a web row drags with pointer events and drops on a registered target", (t)
     scope.window = previousWindow;
     scope.document = previousDocument;
   });
-  const rowListeners = new Map();
-  const windowListeners = new Map();
-  const row = {
-    addEventListener(type, listener) {
-      rowListeners.set(type, listener);
-    },
-    removeEventListener(type) {
-      rowListeners.delete(type);
-    },
-  };
-  const targetNode = { parentElement: null, __paseoDropTarget: null };
-  scope.window = {
-    addEventListener(type, listener) {
-      windowListeners.set(type, listener);
-    },
-    removeEventListener(type) {
-      windowListeners.delete(type);
-    },
-  };
-  scope.document = { elementFromPoint: () => targetNode };
+  scope.window = {};
+  const header = { parentElement: null };
+  const child = { parentElement: header };
+  scope.document = { elementFromPoint: () => child };
   const events = [];
-  const cleanup = bindDragSource(
-    "web",
-    row,
-    () => events.push("start"),
-    () => events.push("end"),
-  );
   bindDropTarget(
     "web",
-    targetNode,
+    header,
     true,
     (active) => events.push(active),
     () => events.push("drop"),
   );
-  rowListeners.get("pointerdown")({ pointerType: "mouse", button: 0, clientX: 0, clientY: 0 });
-  assert.equal(windowListeners.size, 3);
-  windowListeners.get("pointermove")({ clientX: 10, clientY: 0, preventDefault() {} });
-  windowListeners.get("pointerup")({
-    clientX: 10,
-    clientY: 0,
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  assert.deepEqual(events, ["start", true, false, "drop", "end"]);
-  assert.equal(windowListeners.size, 1);
-  cleanup();
-  assert.equal(rowListeners.size, 0);
+  const hit = hitTestDropTarget(10, 20);
+  assert.equal(hit.node, header);
+  hit.highlight(true);
+  hit.drop();
+  assert.deepEqual(events, [true, "drop"]);
+  scope.document = { elementFromPoint: () => null };
+  assert.equal(hitTestDropTarget(10, 20), null);
 });
-
-for (const [platform, pointerType, button] of [
-  ["web", "touch", 0],
-  ["web", "mouse", 2],
-  ["ios", "touch", 0],
-  ["android", "touch", 0],
-]) {
-  test(`${platform} ${pointerType} button ${button} leaves native dragging off`, (t) => {
-    const scope = globalThis;
-    const previousWindow = scope.window;
-    const previousDocument = scope.document;
-    t.after(() => {
-      scope.window = previousWindow;
-      scope.document = previousDocument;
-    });
-    const rowListeners = new Map();
-    const windowListeners = new Map();
-    scope.window = {
-      addEventListener(type, listener) {
-        windowListeners.set(type, listener);
-      },
-      removeEventListener(type) {
-        windowListeners.delete(type);
-      },
-    };
-    scope.document = { elementFromPoint: () => null };
-    const row = {
-      addEventListener(type, listener) {
-        rowListeners.set(type, listener);
-      },
-      removeEventListener(type) {
-        rowListeners.delete(type);
-      },
-    };
-    const cleanup = bindDragSource(platform, row, assert.fail, assert.fail);
-    rowListeners.get("pointerdown")?.({ pointerType, button, clientX: 0, clientY: 0 });
-    assert.equal(windowListeners.size, 0);
-    cleanup();
-  });
-}
 
 test("a drop target registers highlight and drop callbacks", () => {
   const header = {};

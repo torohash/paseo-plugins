@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import {
   useSettings,
   useWorkspace,
@@ -23,7 +23,7 @@ import {
 } from "./model";
 import { ProjectBadge, sidebarColors, Status } from "./status";
 import { useSidebarState } from "./use-sidebar-state";
-import { bindDragSource, bindDropTarget } from "./web";
+import { bindDropTarget, hitTestDropTarget, type DropTargetHit } from "./web";
 
 type Drag = { reference: WorkspaceRef; from: string | null; target?: string | null };
 
@@ -85,25 +85,58 @@ function WorkspaceRow({
   tree: Tree;
 }) {
   const suppressPress = useRef(false);
-  const rowRef = useRef<View>(null);
   const treeRef = useRef(tree);
   treeRef.current = tree;
   const workspace = useWorkspace(reference);
   const [hovered, setHovered] = useState(false);
-  useEffect(() => {
-    return bindDragSource(
-      tree.view.layout.platform,
-      rowRef.current,
-      () => {
+  const dragRef = useRef<{ started: boolean; active: DropTargetHit | null }>({
+    started: false,
+    active: null,
+  });
+  const panResponder = useMemo(() => {
+    const clear = () => {
+      if (dragRef.current.active) dragRef.current.active.highlight(false);
+      dragRef.current.active = null;
+    };
+    const finish = () => {
+      clear();
+      if (dragRef.current.started) {
+        dragRef.current.started = false;
+        treeRef.current.setDrag(null);
+      }
+    };
+    return PanResponder.create({
+      onStartShouldSetPanResponder: () => false,
+      onMoveShouldSetPanResponder: (_, gesture) =>
+        treeRef.current.view.layout.platform === "web" &&
+        !dragRef.current.started &&
+        Math.hypot(gesture.dx, gesture.dy) >= 6,
+      onPanResponderGrant: () => {
         suppressPress.current = true;
+        dragRef.current.started = true;
         treeRef.current.setDrag({ reference, from: categoryId });
       },
-      () => {
-        suppressPress.current = true;
-        treeRef.current.setDrag(null);
+      onPanResponderMove: (event, gesture) => {
+        const x = event.nativeEvent.pageX ?? gesture.moveX;
+        const y = event.nativeEvent.pageY ?? gesture.moveY;
+        const hit = hitTestDropTarget(x, y);
+        if (hit?.node !== dragRef.current.active?.node) {
+          clear();
+          dragRef.current.active = hit;
+          if (hit) hit.highlight(true);
+        }
       },
-    );
-  }, [tree.view.layout.platform, reference, categoryId]);
+      onPanResponderRelease: (event, gesture) => {
+        const x = event.nativeEvent.pageX ?? gesture.moveX;
+        const y = event.nativeEvent.pageY ?? gesture.moveY;
+        const hit = hitTestDropTarget(x, y);
+        finish();
+        if (hit) hit.drop();
+      },
+      onPanResponderTerminate: finish,
+      onPanResponderTerminationRequest: () => false,
+    });
+  }, [reference, categoryId]);
   if (!workspace) return null;
   const { colors, metrics } = tree;
   const title = workspace.title ?? workspace.name;
@@ -114,12 +147,12 @@ function WorkspaceRow({
   const showArchive = hovered || metrics.touch;
   return (
     <View
+      {...panResponder.panHandlers}
       onPointerEnter={(event) => setHovered(event.nativeEvent.pointerType !== "touch")}
       onPointerLeave={() => setHovered(false)}
       style={{ justifyContent: "center", marginBottom: metrics.itemGap }}
     >
       <Pressable
-        ref={rowRef}
         aria-selected={selected}
         accessibilityRole="button"
         accessibilityState={{ selected }}
@@ -136,6 +169,7 @@ function WorkspaceRow({
         accessibilityHint="ドラッグまたは長押しでカテゴリを移動"
         onPointerDown={() => {
           suppressPress.current = false;
+          dragRef.current.started = false;
         }}
         onPress={() => {
           if (!suppressPress.current) tree.open(workspace);
