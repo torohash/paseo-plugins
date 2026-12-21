@@ -3,7 +3,8 @@ import test from "node:test";
 import {
   applyWorkspaceAction,
   ArchiveWarningsError,
-  categoryIndex,
+  defaultPreferences,
+  pinQuery,
   projectQuery,
 } from "../client/model.ts";
 
@@ -85,11 +86,9 @@ test("Paseo 0.22.1 returns the warning alongside its archive error", async () =>
   );
 });
 
-test("archiving workspaces disappear even during a category move", () => {
-  const moves = new Map([[reference.key, "a"]]);
+test("archiving workspaces remain visible with a busy indicator until removed", () => {
   const item = { ref: reference, archivingAt: "2026-01-01T00:00:00Z" };
-  const index = categoryIndex({ categories: [{ id: "a" }], projectCategories: {} });
-  assert.equal(projectQuery("a", index, moves).where(item), false);
+  assert.equal(projectQuery(defaultPreferences, new Map(), new Map()).where(item), true);
 });
 
 test("pinned rows come first, then newest created, then missing timestamps", () => {
@@ -98,6 +97,11 @@ test("pinned rows come first, then newest created, then missing timestamps", () 
   const older = { ref: ref("older"), createdAt: "2026-01-02" };
   const newer = { ref: ref("newer"), createdAt: "2026-01-03" };
   const idle = { ref: ref("idle"), createdAt: null };
-  const { orderBy } = projectQuery(null, categoryIndex({ categories: [], projectCategories: {} }));
-  assert.deepEqual([idle, older, newer, pinned].sort(orderBy), [pinned, newer, older, idle]);
+  const rows = [idle, older, newer, pinned];
+  const pins = pinQuery(defaultPreferences);
+  const query = projectQuery(defaultPreferences, new Map(), new Map());
+  assert.deepEqual(
+    [...rows.filter(pins.where).sort(pins.orderBy), ...rows.filter(query.where).sort(query.orderBy)],
+    [pinned, newer, older, idle],
+  );
 });

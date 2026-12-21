@@ -1,21 +1,35 @@
-import { useState } from "react";
-import { Pressable, Text } from "react-native";
+import { useRef, useState } from "react";
+import type { MenuAnchor } from "./web";
+import {
+  Pressable,
+  Text,
+  View,
+  useWindowDimensions,
+  Modal as NativeModal,
+  ScrollView,
+} from "react-native";
 import {
   workspaceCategory,
   workspaceTarget,
   type CategoryIndex,
   type Moves,
   type WorkspaceAction,
+  type Preferences,
 } from "./model";
-import type { PluginTheme } from "@getpaseo/plugin";
-import { useWorkspace, type SettingsState, type WorkspaceRef } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
+import type { PluginTheme, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
+import {
+  useWorkspace,
+  type PluginHostSummary,
+  type Group,
+  type ProjectRef,
+  type SettingsState,
+  type WorkspaceRef,
+} from "@getpaseo/plugin/client";
+import { copyText, Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { categorySettings, Category } from "../shared/categories";
 
 type DialogProps = { theme: PluginTheme; close: () => void };
-export type Edit =
-  | { kind: "add" }
-  | { kind: "rename"; category: Category | null };
+export type Edit = { kind: "add" } | { kind: "rename"; category: Category | null };
 
 function EditDialog({
   theme,
@@ -162,15 +176,19 @@ export function CategoryDialog({
   );
 }
 
-export type WorkspaceMenu =
-  | { reference: WorkspaceRef; kind: "menu" | "move" }
-  | { reference: WorkspaceRef; kind: "archive"; warnings: string[] };
+export type WorkspaceMenu = { reference: WorkspaceRef; kind: "menu" | "move"; anchor?: MenuAnchor };
 
 export function WorkspaceDialog({
   theme,
   menu,
   hostLabel,
   archive,
+  branch,
+  indicator,
+  labels,
+  editInline,
+  mark,
+  select,
   index,
   categories,
   uncategorizedName,
@@ -180,16 +198,33 @@ export function WorkspaceDialog({
 }: DialogProps & {
   menu: WorkspaceMenu;
   hostLabel: string | null;
-  archive: (ref: WorkspaceRef, force?: boolean) => Promise<void>;
+  archive: (refs: WorkspaceRef[]) => Promise<void>;
+  branch: string | null;
+  indicator: WorkspaceIndicator;
+  labels: readonly string[];
+  editInline?: () => void;
+  mark: (workspace: PluginWorkspaceSnapshot) => void;
+  select: () => void;
   index: CategoryIndex;
   categories: Category[];
   uncategorizedName: string;
   moves: Moves;
-  perform: (ref: WorkspaceRef, action: WorkspaceAction) => Promise<void>;
+  perform: (ref: WorkspaceRef, action: WorkspaceAction) => Promise<unknown>;
 }) {
   const { reference } = menu;
   const workspace = useWorkspace(reference);
-  const [kind, setKind] = useState<WorkspaceMenu["kind"] | "rename">(menu.kind);
+  const [kind, setKind] = useState<WorkspaceMenu["kind"] | "rename" | "labels">(menu.kind);
+  const [label, setLabel] = useState("");
+  const toast = useToast();
+  async function copy(text: string) {
+    try {
+      await copyText(text);
+      toast.show("コピーしました");
+      close();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+    }
+  }
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -208,23 +243,48 @@ export function WorkspaceDialog({
 
   const name = workspace ? (workspace.title ?? workspace.name) : "ワークスペースが見つかりません";
   const target = workspaceTarget(name, hostLabel);
-  if (workspace && menu.kind === "archive") {
+  if (workspace && kind === "labels") {
+    const assign = (name: string, assigned: boolean) => run({ kind: "label", name, assigned });
+    const names = [...new Set([...labels, ...workspace.labels])];
+    const trimmed = label.trim();
     return (
-      <EditDialog
+      <OptionsDialog
         theme={theme}
-        title="ワークスペースをアーカイブ"
-        label="ワークスペース名"
-        initialName={name}
-        confirmation={{
-          message: `「${target}」をアーカイブしますか？`,
-          button: "アーカイブ",
-          warnings: menu.warnings,
-        }}
+        title="ラベル"
+        target={target}
         pending={pending}
         error={error}
-        save={() => archive(reference, true)}
         close={close}
-      />
+        options={names
+          .filter((name) => name.toLowerCase().includes(trimmed.toLowerCase()))
+          .map((name) => ({
+            title: name,
+            selected: workspace.labels.includes(name),
+            onPress: () => assign(name, !workspace.labels.includes(name)),
+          }))}
+      >
+        <TextInput
+          autoFocus
+          accessibilityLabel="ラベル名"
+          placeholder="ラベルを検索・作成"
+          value={label}
+          onChangeText={setLabel}
+          editable={!pending}
+          style={{ color: theme.colors.foreground, padding: 10 }}
+          onSubmitEditing={() => {
+            if (trimmed) void assign(trimmed, true);
+          }}
+        />
+        {trimmed && !names.some((n) => n.toLowerCase() === trimmed.toLowerCase()) && (
+          <Pressable
+            accessibilityRole="button"
+            disabled={pending}
+            onPress={() => assign(trimmed, true)}
+          >
+            <Text style={{ color: theme.colors.foreground, padding: 10 }}>「{trimmed}」を作成</Text>
+          </Pressable>
+        )}
+      </OptionsDialog>
     );
   }
   if (workspace && kind === "rename") {
@@ -269,17 +329,37 @@ export function WorkspaceDialog({
     <OptionsDialog
       {...dialog}
       title="ワークスペースの操作"
+      anchor={menu.anchor}
       options={
         workspace
           ? [
-              { title: "カテゴリへ移動", icon: "FolderInput", onPress: () => show("move") },
-              { title: "名前を変更", icon: "Pencil", onPress: () => show("rename") },
+              { title: "パスをコピー", icon: "Copy", onPress: () => copy(workspace.directory) },
+              ...(branch
+                ? [{ title: "ブランチ名をコピー", icon: "Copy", onPress: () => copy(branch) }]
+                : []),
+              {
+                title: "名前を変更",
+                icon: "Pencil",
+                onPress: editInline ?? (() => show("rename")),
+              },
+              ...(indicator === "done" || indicator === "attention" || indicator === "failed"
+                ? [
+                    {
+                      title: indicator === "done" ? "未読にする" : "既読にする",
+                      icon: indicator === "done" ? "Circle" : "CircleCheck",
+                      onPress: () => mark(workspace),
+                    },
+                  ]
+                : []),
               {
                 title: pinned ? "ピン留めを解除" : "ピン留め",
                 icon: pinned ? "PinOff" : "Pin",
                 onPress: () => run({ kind: "pin", pinned: !pinned }),
               },
-              { title: "アーカイブ", icon: "Archive", onPress: () => archive(reference) },
+              { title: "ラベル", icon: "Tag", onPress: () => show("labels") },
+              { title: "カテゴリへ移動", icon: "FolderInput", onPress: () => show("move") },
+              { title: "選択", icon: "SquareCheckBig", onPress: select },
+              { title: "アーカイブ", icon: "Archive", onPress: () => archive([reference]) },
             ]
           : []
       }
@@ -318,7 +398,7 @@ export function MoveDialog({
   );
 }
 
-function OptionsDialog({
+export function OptionsDialog({
   theme,
   title,
   target,
@@ -326,7 +406,11 @@ function OptionsDialog({
   error,
   close,
   options,
+  anchor,
+  children,
 }: OptionsProps & {
+  children?: React.ReactNode;
+  anchor?: MenuAnchor;
   title: string;
   options: {
     key?: string;
@@ -338,6 +422,101 @@ function OptionsDialog({
 }) {
   const { colors, fontSize } = theme;
   const text = { color: colors.foreground, fontSize: fontSize?.base ?? 14 };
+  const { height, width } = useWindowDimensions();
+  const [highlight, setHighlight] = useState<string>();
+  const buttons = useRef<(View | null)[]>([]);
+  const content = (
+    <>
+      {!anchor && (
+        <Text style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>{target}</Text>
+      )}
+      {error && (
+        <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
+          {error}
+        </Text>
+      )}
+      {children}
+      {options.map(({ key, title, icon, selected, onPress }, i) => (
+        <Pressable
+          key={key ?? title}
+          ref={(node) => {
+            buttons.current[i] = node;
+          }}
+          onHoverIn={() => setHighlight(key ?? title)}
+          onHoverOut={() => setHighlight(undefined)}
+          onFocus={() => setHighlight(key ?? title)}
+          onBlur={() => setHighlight(undefined)}
+          accessibilityRole="button"
+          accessibilityLabel={title}
+          accessibilityState={{ selected }}
+          aria-selected={selected}
+          disabled={pending}
+          onPress={onPress}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 12,
+            paddingVertical: anchor ? 7 : 12,
+            gap: 10,
+            borderRadius: 8,
+            backgroundColor:
+              pressed || selected || highlight === (key ?? title) ? colors.surface2 : undefined,
+          })}
+        >
+          {icon && <Icon name={icon} color={colors.foregroundMuted} size={16} />}
+          <Text style={{ ...text, flex: 1 }}>{title}</Text>
+          {selected && <Icon name="Check" color={colors.accent} size={16} />}
+        </Pressable>
+      ))}
+    </>
+  );
+  if (anchor) {
+    const menuWidth = Math.min(260, width - 16);
+    const itemHeight = Math.max(34, text.fontSize + 20);
+    const menuHeight = options.length * itemHeight + (error ? 60 : 0) + 12;
+    const left = Math.max(8, Math.min(anchor.x, width - menuWidth - 8));
+    const top = Math.max(8, Math.min(anchor.y, height - menuHeight - 8));
+    return (
+      <NativeModal
+        visible
+        transparent
+        onRequestClose={() => {
+          if (!pending) close();
+        }}
+      >
+        <Pressable accessible={false} disabled={pending} onPress={close} style={{ flex: 1 }} />
+        <View
+          accessibilityLabel={title + " " + target}
+          style={{
+            position: "absolute",
+            left,
+            top,
+            width: menuWidth,
+            maxHeight: height - 16,
+            backgroundColor: colors.surface1,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: colors.border,
+            boxShadow: "0 4px 18px " + colors.border,
+            padding: 5,
+          }}
+          {...{
+            onKeyDown: (event: { key: string; target: unknown; preventDefault(): void }) => {
+              const dir = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+              if (!dir || !options.length) return;
+              event.preventDefault();
+              const current = buttons.current.findIndex((node) => node === event.target);
+              buttons.current[
+                ((current < 0 && dir < 0 ? 0 : current) + dir + options.length) % options.length
+              ]?.focus();
+            },
+          }}
+        >
+          <ScrollView keyboardShouldPersistTaps="handled">{content}</ScrollView>
+        </View>
+      </NativeModal>
+    );
+  }
   return (
     <Modal
       open
@@ -346,36 +525,217 @@ function OptionsDialog({
         if (!open && !pending) close();
       }}
     >
-      <Modal.Content contentContainerStyle={{ padding: 16, gap: 4 }}>
-        <Text style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>{target}</Text>
-        {error && (
-          <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
-            {error}
-          </Text>
+      <Modal.Content contentContainerStyle={{ padding: 16, gap: 4 }}>{content}</Modal.Content>
+    </Modal>
+  );
+}
+
+export function ArchiveDialog({
+  theme,
+  close,
+  warnings,
+  confirm,
+}: DialogProps & {
+  warnings: { ref: WorkspaceRef; name: string; messages: string[] }[];
+  confirm: () => Promise<void>;
+}) {
+  return (
+    <EditDialog
+      theme={theme}
+      title="ワークスペースをアーカイブ"
+      label="ワークスペース名"
+      initialName=""
+      confirmation={{
+        message:
+          warnings.length === 1
+            ? "「" + warnings[0].name + "」をアーカイブしますか？"
+            : warnings.length + " 件のワークスペースをアーカイブしますか？",
+        button: "アーカイブ",
+        warnings: warnings.flatMap(({ name, messages }) =>
+          warnings.length === 1 ? messages : [name, ...messages],
+        ),
+      }}
+      pending={false}
+      error={null}
+      save={confirm}
+      close={close}
+    />
+  );
+}
+
+export function DisplayDialog({
+  theme,
+  close,
+  display,
+  update,
+  hosts,
+  projects,
+  labels,
+}: DialogProps & {
+  display: Preferences;
+  update: (change: Partial<Preferences>) => void;
+  hosts: readonly PluginHostSummary[];
+  projects: readonly Group<ProjectRef>[];
+  labels: readonly string[];
+}) {
+  const { colors, fontSize } = theme;
+  const { group, sort } = display;
+  function choices(title: string, options: [string, string, boolean, () => void][]) {
+    return (
+      <View style={{ gap: 6 }}>
+        <Text style={{ fontSize: fontSize?.sm ?? 12, color: colors.foregroundMuted }}>{title}</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {options.map(([id, name, selected, onPress]) => (
+            <Pressable
+              key={id}
+              accessibilityRole="button"
+              accessibilityLabel={name}
+              aria-selected={selected}
+              accessibilityState={{ selected }}
+              onPress={onPress}
+              style={({ pressed }) => ({
+                borderRadius: 6,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                backgroundColor: pressed || selected ? colors.surface2 : colors.surface1,
+              })}
+            >
+              <Text
+                style={{
+                  color: selected ? colors.foreground : colors.foregroundMuted,
+                  fontSize: fontSize?.base ?? 14,
+                }}
+              >
+                {selected ? "✓ " : ""}
+                {name}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </View>
+    );
+  }
+  function choose(
+    field: "sort" | "group" | "title" | "trailing" | "checks",
+    title: string,
+    options: Record<string, string>,
+  ) {
+    const current = field === "sort" && !(sort in options) ? "created" : display[field];
+    return choices(
+      title,
+      Object.entries(options).map(([key, label]) => [
+        key,
+        label,
+        current === key,
+        () => update({ [field]: key }),
+      ]),
+    );
+  }
+  function filter(
+    field: "hosts" | "projects" | "labelFilter",
+    title: string,
+    entries: [string, string][],
+  ) {
+    const current = display[field];
+    return choices(
+      title,
+      entries.map(([id, name]) => [
+        id,
+        name,
+        current.includes(id),
+        () =>
+          update({
+            [field]: current.includes(id) ? current.filter((key) => key !== id) : [...current, id],
+          }),
+      ]),
+    );
+  }
+  const items = {
+    branch: "ブランチ",
+    project: "プロジェクト名",
+    host: "ホスト名",
+    changeRequest: "プルリクエスト",
+    services: "サービス",
+    labels: "ラベル",
+    waitingCount: "待機数",
+    heartbeats: "ハートビート",
+    showBackground: "バックグラウンド",
+  } as const;
+  return (
+    <Modal
+      open
+      title="表示設定"
+      onOpenChange={(open) => {
+        if (!open) close();
+      }}
+    >
+      <Modal.Content contentContainerStyle={{ padding: 16, gap: 16 }}>
+        {choose("group", "グループ化", {
+          project: "プロジェクト",
+          status: "ステータス",
+          none: "なし",
+        })}
+        {group !== "status" &&
+          choose("sort", "並び順", {
+            ...(group === "project"
+              ? { manual: "手動" }
+              : { status: "ステータス順", statusChange: "ステータス変更順" }),
+            created: "作成順",
+            lastPrompt: "最終プロンプト順",
+          })}
+        {choose("title", "タイトル", { title: "ワークスペース名", branch: "ブランチ名" })}
+        {choose("trailing", "行末", { timestamp: "時刻", diff: "変更行数", none: "表示しない" })}
+        {choose("checks", "CI", {
+          iconAndText: "アイコンとテキスト",
+          icon: "アイコン",
+          none: "非表示",
+        })}
+        {choices(
+          "行に表示",
+          Object.entries(items).map(([key, label]) => {
+            const item = key as keyof typeof items;
+            return [key, label, display[item], () => update({ [key]: !display[item] })];
+          }),
         )}
-        {options.map(({ key, title, icon, selected, onPress }) => (
-          <Pressable
-            key={key ?? title}
-            accessibilityRole="button"
-            accessibilityLabel={title}
-            accessibilityState={{ selected }}
-            aria-selected={selected}
-            disabled={pending}
-            onPress={onPress}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              padding: 12,
-              gap: 10,
-              borderRadius: 8,
-              backgroundColor: pressed || selected ? colors.surface2 : undefined,
-            })}
-          >
-            {icon && <Icon name={icon} color={colors.foregroundMuted} size={16} />}
-            <Text style={{ ...text, flex: 1 }}>{title}</Text>
-            {selected && <Icon name="Check" color={colors.accent} size={16} />}
-          </Pressable>
-        ))}
+        {hosts.length > 1 &&
+          filter(
+            "hosts",
+            "ホスト",
+            hosts.map((h) => [h.serverId, h.label]),
+          )}
+        {projects.flatMap((g) => g.items).length > 1 &&
+          filter(
+            "projects",
+            "プロジェクトで絞り込み",
+            projects.flatMap((g) =>
+              g.items.map((ref): [string, string] => [
+                ref.key,
+                g.key +
+                  (g.items.length > 1
+                    ? " (" + hosts.find((h) => h.serverId === ref.hostId)?.label + ")"
+                    : ""),
+              ]),
+            ),
+          )}
+        {(labels.length > 0 || display.labelFilter.length > 0) &&
+          filter("labelFilter", "ラベルで絞り込み", [
+            ["", "ラベルなし"],
+            ...labels.map((label): [string, string] => [label.toLowerCase(), label]),
+            ...display.labelFilter
+              .filter((key) => key && !labels.some((label) => label.toLowerCase() === key))
+              .map((key): [string, string] => [key, key]),
+          ])}
+        {(display.projects.length > 0 ||
+          display.hosts.length > 0 ||
+          display.labelFilter.length > 0) &&
+          choices("絞り込み", [
+            [
+              "reset",
+              "フィルターをクリア",
+              false,
+              () => update({ hosts: [], projects: [], labelFilter: [] }),
+            ],
+          ])}
       </Modal.Content>
     </Modal>
   );

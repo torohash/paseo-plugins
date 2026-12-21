@@ -16,11 +16,35 @@ import type {
 import { z } from "zod";
 import type { CategoryValues } from "../shared/categories";
 
+const preferences = z.object({
+  group: z.enum(["project", "status", "none"]).default("project"),
+  sort: z.enum(["manual", "created", "lastPrompt", "status", "statusChange"]).default("created"),
+  title: z.enum(["title", "branch"]).default("title"),
+  trailing: z.enum(["timestamp", "diff", "none"]).default("timestamp"),
+  checks: z.enum(["iconAndText", "icon", "none"]).default("iconAndText"),
+  branch: z.boolean().default(false),
+  project: z.boolean().default(false),
+  host: z.boolean().default(true),
+  changeRequest: z.boolean().default(true),
+  services: z.boolean().default(true),
+  labels: z.boolean().default(true),
+  waitingCount: z.boolean().default(true),
+  heartbeats: z.boolean().default(true),
+  showBackground: z.boolean().default(false),
+  hosts: z.array(z.string()).default([]),
+  projects: z.array(z.string()).default([]),
+  labelFilter: z.array(z.string()).default([]),
+});
+
+export type Preferences = z.infer<typeof preferences>;
+export const defaultPreferences = preferences.parse({});
+
 export const layoutSettings = defineSettings({
   id: "layout",
   scope: "device",
   version: 1,
   schema: z.object({
+    display: preferences.optional(),
     collapsed: z.array(z.string()).default([]),
     order: z.record(z.string(), z.array(z.string())).default({}),
   }),
@@ -51,9 +75,12 @@ export interface RowData {
   reference: ProjectRef | WorkspaceRef | null;
   categoryId: string | null;
   projectKey?: string;
+  groupKey?: string;
   scope: string;
   keys: string[];
   gap: number;
+  reorder?: boolean;
+  projects?: readonly ProjectRef[];
 }
 
 export type SortableSlot = RowData & SortableData;
@@ -83,10 +110,19 @@ export function dropTarget(
   header: boolean,
   row?: { slot: SortableSlot; top: number; bottom: number; y: number },
 ): DropTarget | undefined {
+  if (source.scope === "pins" || row?.slot.scope === "pins") {
+    if (source.scope !== row?.slot.scope) return;
+    return {
+      kind: "row",
+      id: row.slot.sortable.items[row.slot.sortable.index],
+      index: row.slot.sortable.index,
+    };
+  }
   const category = { kind: "category", id: categoryId } as const;
   if (header) return category;
   if (source.categoryId === categoryId) {
-    if (row?.slot.sortable.containerId !== source.sortable.containerId) return;
+    if (source.reorder === false || row?.slot.sortable.containerId !== source.sortable.containerId)
+      return;
     const { slot, bottom, y } = row;
     const { index, items } = slot.sortable;
     // A slot includes its trailing gap. Moving upwards into it inserts after
@@ -94,7 +130,7 @@ export function dropTarget(
     const to = index < source.sortable.index && y >= bottom - slot.gap ? index + 1 : index;
     return { kind: "row", id: items[to], index: to };
   }
-  if (!row) return category;
+  if (!row || row.slot.reorder === false) return category;
   const { slot, top, bottom, y } = row;
   const key = insertionKey(source, slot);
   if (key === undefined) return category;
@@ -167,13 +203,16 @@ export function workspaceCategory(
   const id = moves?.has(workspace.ref.key)
     ? moves.get(workspace.ref.key)
     : workspace.metadata.workspaceCategory;
-  return typeof id === "string" && index.ids.has(id) ? id : index.projectCategory(workspace.project);
+  return typeof id === "string" && index.ids.has(id)
+    ? id
+    : index.projectCategory(workspace.project);
 }
 
 export type WorkspaceAction =
   | { kind: "move"; id: string | null }
   | { kind: "rename"; title: string }
   | { kind: "pin"; pinned: boolean }
+  | { kind: "label"; name: string; assigned: boolean }
   | { kind: "archive"; force?: boolean };
 
 export class ArchiveWarningsError extends Error {
@@ -198,8 +237,13 @@ export async function applyWorkspaceAction(
       return workspace.setTitle(action.title);
     case "pin":
       return workspace.setPinned(action.pinned);
+    case "label":
+      return workspace.setLabel(action.name, { assigned: action.assigned });
     case "archive": {
-      const result = action.force ? await workspace.archive({ force: true }) : await workspace.archive();
+      const result = action.force
+        ? await workspace.archive({ force: true })
+        : await workspace.archive();
+      if ("canceled" in result && result.canceled) return result;
       if (result.warnings?.length) {
         throw new ArchiveWarningsError(result.warnings.map((warning) => warning.message));
       }
@@ -225,34 +269,86 @@ export function workspaceTarget(name: string, hostLabel: string | null) {
   return hostLabel ? `${name}（${hostLabel}）` : name;
 }
 
-export function projectQuery(
-  categoryId: string | null,
-  index: CategoryIndex,
-  moves?: Moves,
+export const statusOrder: WorkspaceIndicator[] = [
+  "needs_input",
+  "failed",
+  "attention",
+  "running",
+  "waiting",
+  "done",
+];
+
+export function workspaceOrder(
+  display: Preferences,
+  reviewed: Reviews,
+  marked?: ReadonlyMap<string, string>,
 ) {
-  return {
-    where(workspace: PluginWorkspaceSnapshot) {
+  const { group, sort } = display;
+  return (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) => {
+    if (
+      group === "status" ||
+      (group === "none" && (sort === "status" || sort === "statusChange"))
+    ) {
+      const rank = (w: PluginWorkspaceSnapshot) =>
+        statusOrder.indexOf(displayIndicator(w, reviewed, marked));
       return (
-        !workspace.archivingAt &&
-        !workspace.background &&
-        categoryId === workspaceCategory(workspace, index, moves)
-      );
-    },
-    groupBy: (workspace: PluginWorkspaceSnapshot) => workspace.project?.key ?? "no-project",
-    orderBy(a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) {
-      return (
-        (b.pinnedAt ?? "").localeCompare(a.pinnedAt ?? "") ||
-        (b.createdAt ?? "").localeCompare(a.createdAt ?? "") ||
+        (sort === "statusChange" && group === "none" ? 0 : rank(a) - rank(b)) ||
+        (b.statusEnteredAt ?? "").localeCompare(a.statusEnteredAt ?? "") ||
+        (a.projectDisplayName ?? "").localeCompare(b.projectDisplayName ?? "") ||
+        a.name.localeCompare(b.name) ||
         a.ref.key.localeCompare(b.ref.key)
       );
-    },
+    }
+    const time = (w: PluginWorkspaceSnapshot) =>
+      Date.parse((sort === "lastPrompt" && w.lastPromptAt) || w.createdAt || "") || 0;
+    return time(b) - time(a) || a.ref.key.localeCompare(b.ref.key);
   };
 }
+
+export function matchesFilters(w: PluginWorkspaceSnapshot, display: Preferences) {
+  return (
+    (!w.background || display.showBackground) &&
+    (!display.hosts.length || display.hosts.includes(w.hostId)) &&
+    (!display.projects.length || (w.project && display.projects.includes(w.project.key))) &&
+    (!display.labelFilter.length ||
+      (w.labels.length ? w.labels : [""]).some((name) =>
+        display.labelFilter.includes(name.toLowerCase()),
+      ))
+  );
+}
+
+export function pinQuery(display: Preferences) {
+  return {
+    where: (w: PluginWorkspaceSnapshot) => !!w.pinnedAt && !!matchesFilters(w, display),
+    orderBy: (a: PluginWorkspaceSnapshot, b: PluginWorkspaceSnapshot) =>
+      (b.pinnedAt ?? "").localeCompare(a.pinnedAt ?? "") || a.ref.key.localeCompare(b.ref.key),
+  };
+}
+
+export function projectQuery(
+  display: Preferences,
+  reviewed: Reviews,
+  projects: ReadonlyMap<string, string>,
+  marked?: ReadonlyMap<string, string>,
+) {
+  return {
+    where: (w: PluginWorkspaceSnapshot) => !w.pinnedAt && !!matchesFilters(w, display),
+    groupBy(w: PluginWorkspaceSnapshot) {
+      if (display.group === "none") return "all";
+      if (display.group === "status") return displayIndicator(w, reviewed, marked);
+      return w.project ? (projects.get(w.project.key) ?? w.project.key) : "no-project";
+    },
+    orderBy: workspaceOrder(display, reviewed, marked),
+  };
+}
+
+const names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 export interface ProjectGroup {
   key: string;
   ref: ProjectRef | null;
   name: string;
+  projects?: readonly ProjectRef[];
   items: readonly WorkspaceRef[];
 }
 
@@ -261,21 +357,30 @@ export function sectionProjects(
   groups: readonly Group<WorkspaceRef>[],
   index: CategoryIndex,
   categoryId: string | null,
+  views: ReadonlyMap<string, string> = new Map(),
+  activeHost?: string,
 ) {
   const rows = new Map(groups.map((group) => [group.key, group.items]));
   const result: ProjectGroup[] = [];
   for (const { key: name, items } of projects) {
     for (const ref of items) {
-      const workspaces = rows.get(ref.key);
+      const key = views.get(ref.key) ?? ref.key;
+      const workspaces = rows.get(key);
       // Keep the home row even when every workspace has an override elsewhere.
       if (!workspaces && index.projectCategory(ref) !== categoryId) continue;
-      result.push({ key: ref.key, ref, name, items: workspaces ?? [] });
+      const shared = views.has(ref.key) && result.find((group) => group.key === key);
+      if (shared) {
+        shared.projects = [...(shared.projects ?? [shared.ref!]), ref];
+        if (ref.hostId === activeHost) shared.ref = ref;
+      } else {
+        result.push({ key, ref, name, items: workspaces ?? [] });
+      }
     }
   }
-  result.sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+  result.sort((a, b) => names.compare(a.name, b.name) || a.key.localeCompare(b.key));
   const unowned = rows.get("no-project");
   if (unowned) {
-    result.push({ key: "no-project", ref: null, name: "プロジェクトなし", items: unowned });
+    result.unshift({ key: "no-project", ref: null, name: "プロジェクトなし", items: unowned });
   }
   return result;
 }
@@ -366,7 +471,16 @@ export function reviewAttention(
   return next;
 }
 
-export function displayIndicator(workspace: PluginWorkspaceSnapshot, reviewed: Reviews) {
+export function displayIndicator(
+  workspace: PluginWorkspaceSnapshot,
+  reviewed: Reviews,
+  marked?: ReadonlyMap<string, string>,
+): WorkspaceIndicator {
+  if (
+    workspace.indicator === "done" &&
+    marked?.get(workspace.ref.key) === workspaceEvent(workspace)
+  )
+    return "attention";
   return canReview(workspace) &&
     reviewed.get(workspace.ref.key)?.event === workspaceEvent(workspace)
     ? "done"
@@ -395,6 +509,7 @@ export function sidebarMetrics(base: number, compact: boolean, native: boolean) 
     chevronMargin: 2 - chevron / 2,
     timeMargin: 2 - chevron / 4 - 0.5,
     rowHeight: px(touch ? 44 : 36),
+    linkHeight: px(touch ? 36 : 24),
     rowPadding: px(8),
     titleLine: px(20),
     itemGap: px(2),

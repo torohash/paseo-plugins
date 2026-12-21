@@ -5,12 +5,16 @@ import {
   type DroppableContainer,
   type SensorProps,
 } from "@dnd-kit/core";
-import { AppState, Platform } from "react-native";
+import { useRef, type RefObject, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { AppState, Platform, type GestureResponderEvent, type PointerEvent } from "react-native";
 import { dropTarget, type DropTarget, type SortableSlot } from "./model";
 
 interface BrowserWindow extends EventTarget {
-  document: {
+  navigator: { userAgent: string };
+  document: EventTarget & {
     visibilityState: string;
+    body: Parameters<typeof createPortal>[1];
     hasFocus(): boolean;
     elementFromPoint(x: number, y: number): unknown;
   };
@@ -27,12 +31,14 @@ export function subscribeFocus(update: () => void) {
   const subscription = AppState.addEventListener("change", update);
   const window = globalThis as unknown as BrowserWindow;
   if (Platform.OS === "web") {
+    window.document.addEventListener("visibilitychange", update);
     window.addEventListener("focus", update);
     window.addEventListener("blur", update);
   }
   return () => {
     subscription.remove();
     if (Platform.OS === "web") {
+      window.document.removeEventListener("visibilitychange", update);
       window.removeEventListener("focus", update);
       window.removeEventListener("blur", update);
     }
@@ -77,6 +83,11 @@ function targetAt(
     if ((slot.projectKey && source.projectKey) || (!slot.projectKey && !row)) {
       row = { node: element, slot };
     }
+  }
+  if (source.scope === "pins") {
+    if (!row || row.slot.scope !== "pins") return;
+    const { index, items } = row.slot.sortable;
+    return { kind: "row", id: items[index], index };
   }
   if (!section) return;
   if (!row) return dropTarget(source, section.id, section.header);
@@ -148,7 +159,127 @@ export class RowMouseSensor extends MouseSensor {
   }
 }
 
+// Mouse focus remains on a clicked row after the pointer leaves. Keep the
+// actions open for keyboard focus, including Tab from the row onto its menu.
+export function rowFocus(set: (focused: boolean) => void, selection = false) {
+  if (Platform.OS !== "web") return {};
+  return {
+    onFocus(event: { target: unknown }) {
+      set(
+        selection ||
+          (event.target as { matches(selector: string): boolean }).matches(":focus-visible"),
+      );
+    },
+    onBlur(event: { currentTarget: unknown; relatedTarget?: unknown }) {
+      if (!event.relatedTarget || !(event.currentTarget as SlotNode).contains(event.relatedTarget))
+        set(false);
+    },
+  };
+}
+
 export function hasCoarsePointer() {
   const scope = globalThis as unknown as { matchMedia(query: string): { matches: boolean } };
-  return scope.matchMedia("(pointer: coarse)").matches;
+  return Platform.OS !== "web" || scope.matchMedia("(pointer: coarse)").matches;
+}
+
+export function navigationModifier() {
+  const browser = globalThis as unknown as BrowserWindow;
+  return Platform.OS === "web" && !browser.navigator.userAgent.includes("Electron/")
+    ? "Alt"
+    : "Mod";
+}
+
+export function watchHints(show: (visible: boolean) => void) {
+  if (Platform.OS !== "web") return;
+  const browser = globalThis as unknown as BrowserWindow;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reset = () => {
+    clearTimeout(timer);
+    show(false);
+  };
+  function modifier(event: Event) {
+    const { key, repeat } = event as Event & { key: string; repeat: boolean };
+    const keyName =
+      navigationModifier() === "Alt"
+        ? "Alt"
+        : browser.navigator.userAgent.includes("Macintosh")
+          ? "Meta"
+          : "Control";
+    if (key !== keyName || repeat) return;
+    reset();
+    if (event.type === "keydown") timer = setTimeout(() => show(true), 150);
+  }
+  browser.addEventListener("keydown", modifier, true);
+  browser.addEventListener("keyup", modifier, true);
+  browser.addEventListener("blur", reset);
+  return () => {
+    clearTimeout(timer);
+    browser.removeEventListener("keydown", modifier, true);
+    browser.removeEventListener("keyup", modifier, true);
+    browser.removeEventListener("blur", reset);
+  };
+}
+
+export function watchCardDismiss(dismiss: () => void) {
+  if (Platform.OS !== "web") return;
+  const browser = globalThis as unknown as BrowserWindow;
+  browser.addEventListener("scroll", dismiss, true);
+  browser.addEventListener("blur", dismiss);
+  return () => {
+    browser.removeEventListener("scroll", dismiss, true);
+    browser.removeEventListener("blur", dismiss);
+  };
+}
+
+export function hoverCard(content: ReactNode) {
+  if (Platform.OS !== "web") return null;
+  return createPortal(content, (globalThis as unknown as BrowserWindow).document.body);
+}
+
+export type MenuAnchor = { x: number; y: number };
+
+export function contextMenu(open: (anchor: MenuAnchor) => void) {
+  if (Platform.OS !== "web") return {};
+  return {
+    onContextMenu(event: Event & { clientX: number; clientY: number }) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!hasCoarsePointer()) open({ x: event.clientX, y: event.clientY });
+    },
+  };
+}
+
+// dnd-kit consumes the click following a drop, including another genuine click
+// within 50ms. A primary mouse press belongs to its own down/up pair. Keep
+// Pressable in charge of keyboard, assistive, touch and native activation.
+export function useRowPress(
+  dragged: RefObject<boolean>,
+  activate: (event: GestureResponderEvent | PointerEvent) => void,
+) {
+  const mouse = useRef(false);
+  const handled = useRef(false);
+  return {
+    onPointerDown(event: PointerEvent) {
+      dragged.current = false;
+      handled.current = false;
+      mouse.current = event.nativeEvent.pointerType === "mouse" && event.nativeEvent.button === 0;
+    },
+    onPointerCancel() {
+      mouse.current = false;
+    },
+    onPointerLeave() {
+      mouse.current = false;
+    },
+    onPointerUp(event: PointerEvent) {
+      if (!mouse.current || event.nativeEvent.button !== 0) return;
+      mouse.current = false;
+      handled.current = true;
+      if (!dragged.current) activate(event);
+    },
+    onPress(event: GestureResponderEvent) {
+      const { detail } = event.nativeEvent as { detail?: number };
+      if (Platform.OS !== "web" || !detail || (!handled.current && !dragged.current))
+        activate(event);
+    },
+  };
 }

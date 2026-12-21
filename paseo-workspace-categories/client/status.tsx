@@ -1,3 +1,4 @@
+import { statusNames } from "./projection";
 import { useEffect } from "react";
 import { Animated, Easing, Platform, View } from "react-native";
 import type { PluginTheme, WorkspaceIndicator } from "@getpaseo/plugin";
@@ -98,7 +99,35 @@ const waiting = {
   </svg>`,
 };
 
-export function Status({ indicator, colors }: { indicator: WorkspaceIndicator; colors: Colors }) {
+export function Status({
+  indicator,
+  colors,
+  kind,
+}: {
+  indicator: WorkspaceIndicator;
+  colors: Colors;
+  kind?: string;
+}) {
+  if (indicator === "failed" && kind) {
+    const name =
+      kind === "local_checkout" ? "Monitor" : kind === "worktree" ? "FolderGit2" : "Folder";
+    return (
+      <View>
+        <Icon name={name} size={14} color={colors.foregroundMuted} />
+        <View
+          style={{
+            ...dot,
+            position: "absolute",
+            right: 0,
+            bottom: 0,
+            backgroundColor: colors.failed,
+            borderColor: colors.surface0,
+            borderWidth: 1,
+          }}
+        />
+      </View>
+    );
+  }
   if (indicator === "running") return <RunningRing color={colors.running} />;
   if (indicator === "waiting") return <Icon icon={waiting} size={10} color={colors.running} />;
   if (indicator === "needs_input") {
@@ -111,6 +140,32 @@ export function Status({ indicator, colors }: { indicator: WorkspaceIndicator; c
   return (
     <View
       style={[dot, { backgroundColor: colors[indicator], opacity: indicator === "done" ? 0.3 : 1 }]}
+    />
+  );
+}
+
+export function StatusGroupIcon({
+  bucket,
+  colors,
+  size,
+}: {
+  bucket: WorkspaceIndicator;
+  colors: Colors;
+  size: number;
+}) {
+  if (bucket === "waiting") return <Icon icon={waiting} size={size} color={colors.running} />;
+  const name = {
+    needs_input: "CircleAlert",
+    failed: "CircleX",
+    running: "CircleDot",
+    attention: "CircleCheck",
+    done: "CircleCheck",
+  }[bucket];
+  return (
+    <Icon
+      name={name}
+      size={size}
+      color={bucket === "done" ? colors.foregroundMuted : colors[bucket]}
     />
   );
 }
@@ -129,6 +184,9 @@ export function ProjectBadge({
   const offset = ring ? -5 : -4;
   return (
     <View
+      role="status"
+      accessibilityLabel={statusNames[indicator]}
+      testID="project-status-badge"
       style={[
         centered,
         {

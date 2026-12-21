@@ -6,6 +6,8 @@ import {
   displayIndicator,
   projectBadge,
   categoryIndex,
+  defaultPreferences,
+  pinQuery,
   projectQuery,
   relativeTime,
   reviewAttention,
@@ -112,7 +114,8 @@ for (const [description, moves, expected] of [
 ]) {
   test(`the check and the only matching section agree ${description}`, () => {
     const matches = [...index.ids, null].filter((id) =>
-      projectQuery(id, index, moves).where(workspace),
+      projectQuery(defaultPreferences, new Map(), new Map()).where(workspace) &&
+      workspaceCategory(workspace, index, moves) === id,
     );
     assert.deepEqual([workspaceCategory(workspace, index, moves), matches], [expected, [expected]]);
   });
@@ -168,15 +171,16 @@ test("background workspaces stay hidden even during a category move", () => {
   const moves = new Map([[workspace.ref.key, "b"]]);
   const hidden = { ...workspace, background: true };
   assert.deepEqual(
-    [...index.ids, null].filter((id) => projectQuery(id, index, moves).where(hidden)),
+    [...index.ids, null].filter((id) => workspaceCategory(hidden, index, moves) === id &&
+      projectQuery(defaultPreferences, new Map(), new Map()).where(hidden)),
     [],
   );
 });
 
-test("pin time takes priority over creation time within a project", () => {
+test("pin time takes priority over creation time in the pinned section", () => {
   const older = { pinnedAt: "2026-01-05", createdAt: "2026-01-01" };
   const newer = { pinnedAt: "2026-01-04", createdAt: "2026-01-02" };
-  assert.deepEqual([newer, older].sort(projectQuery(null, index).orderBy), [older, newer]);
+  assert.deepEqual([newer, older].sort(pinQuery(defaultPreferences).orderBy), [older, newer]);
 });
 
 const alpha = { key: "first:a" };
@@ -206,8 +210,8 @@ test("unassigned projects appear alongside unowned workspaces in 未分類", () 
   });
   const unowned = { key: "no-project", items: [workspace.ref] };
   assert.deepEqual(sectionProjects(projects, [unowned], assigned, null), [
-    { key: other.key, ref: other, name: "Alpha", items: [] },
     { key: "no-project", ref: null, name: "プロジェクトなし", items: [workspace.ref] },
+    { key: other.key, ref: other, name: "Alpha", items: [] },
   ]);
 });
 

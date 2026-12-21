@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
+  useActionHandler,
+  useActionScope,
+  useProjects,
   useAgents,
+  type PluginHostSummary,
   usePaseo,
+  useSettings,
   useWorkspaces,
   type PluginSidebarViewProps,
   type WorkspaceRef,
@@ -11,6 +16,14 @@ import {
   agentAttention,
   applyWorkspaceAction,
   canReview,
+  defaultPreferences,
+  displayIndicator,
+  pinQuery,
+  projectQuery,
+  workspaceCategory,
+  type CategoryIndex,
+  layoutSettings,
+  type Layout,
   reviewAttention,
   selectedWorkspace,
   workspaceEvent,
@@ -19,7 +32,9 @@ import {
   type Reviews,
   type WorkspaceAction,
 } from "./model";
-import { appFocused, subscribeFocus } from "./web";
+import type { useHostDetails } from "./use-host-details";
+import { normalizeFolds, projectSidebar, projectViews } from "./projection";
+import { appFocused, subscribeFocus, watchHints } from "./web";
 
 export function useSidebarState({ active, navigation }: PluginSidebarViewProps) {
   const paseo = usePaseo();
@@ -37,19 +52,39 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
   // An active ref can arrive before its workspace on navigation or reconnect.
   const [current] = useWorkspaces({ where: (w) => w.ref.key === selected });
   const focused = visible ? current?.key : undefined;
+  const [marked, setMarked] = useState(new Map<string, string>());
+  function markRead(key: string) {
+    setReviewed((previous) => reviewAttention(previous, unread, agents, key));
+    setMarked((previous) => {
+      if (!previous.has(key)) return previous;
+      const next = new Map(previous);
+      next.delete(key);
+      return next;
+    });
+  }
+  function markUnread(workspace: PluginWorkspaceSnapshot) {
+    if (canReview(workspace)) {
+      setReviewed((previous) => {
+        const next = new Map(previous);
+        next.delete(workspace.ref.key);
+        return next;
+      });
+    } else {
+      setMarked((previous) => new Map(previous).set(workspace.ref.key, workspaceEvent(workspace)));
+    }
+  }
   const lastFocus = useRef<string | undefined>(undefined);
   useEffect(() => {
     const entered = focused !== lastFocus.current;
     lastFocus.current = focused;
-    setReviewed((previous) =>
-      reviewAttention(previous, unread, agents, entered ? focused : undefined),
-    );
+    if (entered && focused) markRead(focused);
+    else setReviewed((previous) => reviewAttention(previous, unread, agents));
   }, [focused, unread, agents]);
 
-  function open(workspace: PluginWorkspaceSnapshot) {
-    navigation.openWorkspace(workspace.ref);
-    setOpening({ from: activeKey, target: workspace.ref.key });
-    setReviewed((previous) => reviewAttention(previous, unread, agents, workspace.ref.key));
+  function open(reference: WorkspaceRef) {
+    navigation.openWorkspace(reference);
+    setOpening({ from: activeKey, target: reference.key });
+    markRead(reference.key);
   }
 
   // setMetadata can resolve before the collection publishes the change.
@@ -81,7 +116,7 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
     pending.current.add(reference.key);
     if (action.kind === "move") previewMove(reference, action.id);
     try {
-      await applyWorkspaceAction(paseo, reference, action);
+      return await applyWorkspaceAction(paseo, reference, action);
     } catch (error) {
       if (action.kind === "move") previewMove(reference, moves.get(reference.key));
       throw error;
@@ -90,5 +125,140 @@ export function useSidebarState({ active, navigation }: PluginSidebarViewProps) 
     }
   }
 
-  return { selected, open, reviewed, moves, perform };
+  return { selected, open, reviewed, marked, markRead, markUnread, moves, perform };
+}
+
+// A second click can precede the SDK publishing the first save. Keep responding
+// to clicks and write each new layout against the revision the SDK just returned.
+export function useLayout() {
+  const settings = useSettings(layoutSettings);
+  const [draft, setDraft] = useState<Layout>();
+  const sent = useRef<{ revision: string; values: Layout } | undefined>(undefined);
+  const stored = settings.status === "ready" ? settings.values : undefined;
+  // A host move may finish after a newer local fold has already been saved.
+  const latest = useRef(stored);
+  latest.current = stored;
+  useEffect(() => {
+    if (!draft || settings.status !== "ready" || settings.saving) return;
+    if (sent.current?.revision === settings.revision) return;
+    if (sent.current?.values === draft || JSON.stringify(stored) === JSON.stringify(draft)) {
+      sent.current = undefined;
+      setDraft(undefined);
+      return;
+    }
+    sent.current = { revision: settings.revision, values: draft };
+    void settings.save(draft, settings.revision).then((saved) => {
+      if (!saved) {
+        sent.current = undefined;
+        setDraft(undefined);
+      }
+    });
+  }, [draft, settings, stored]);
+  function update(change: (values: Layout) => Layout) {
+    const current = latest.current;
+    if (!current) throw new Error("表示設定を読み込めませんでした");
+    setDraft((values) => change(values ?? current));
+  }
+  return { settings, values: draft ?? stored, update };
+}
+
+type SidebarState = ReturnType<typeof useSidebarState>;
+
+export function useProjection(
+  index: CategoryIndex,
+  state: SidebarState,
+  layout: Layout,
+  expanded: ReadonlySet<string>,
+  hosts: readonly PluginHostSummary[],
+  details: ReturnType<typeof useHostDetails>,
+  activeHost?: string,
+) {
+  const allProjects = useProjects({ groupBy: (p) => p.displayName });
+  const labels = useWorkspaces({
+    groupBy: (w) =>
+      w.labels.map((name) => ({
+        key: name.toLowerCase(),
+        title: name,
+      })),
+  });
+  const stored = layout.display ?? defaultPreferences;
+  const hostFilter = stored.hosts.filter((id) => hosts.some((h) => h.serverId === id));
+  const projects = allProjects.flatMap((group) => group.items);
+  const projectFilter = stored.projects.filter((key) => projects.some((ref) => ref.key === key));
+  const display = {
+    ...stored,
+    sort:
+      !layout.display && Object.keys(layout.order).some((key) => key.startsWith("workspaces:"))
+        ? ("manual" as const)
+        : stored.sort,
+    hosts: hostFilter,
+    projects: projectFilter,
+  };
+  const visibleProjects = allProjects.map((group) => ({
+    ...group,
+    items: group.items.filter(
+      (ref) =>
+        (!display.hosts.length || display.hosts.includes(ref.hostId)) &&
+        (!display.projects.length || display.projects.includes(ref.key)),
+    ),
+  }));
+  const views = projectViews(visibleProjects, index, details.project);
+  const groups = useWorkspaces(projectQuery(display, state.reviewed, views, state.marked));
+  const pins = useWorkspaces(pinQuery(display));
+  const byCategory = useWorkspaces({
+    where: (w) => !w.pinnedAt,
+    groupBy: (w) => workspaceCategory(w, index, state.moves) ?? "",
+  });
+  const states = useWorkspaces({
+    groupBy: (w) => displayIndicator(w, state.reviewed, state.marked),
+  });
+  const statuses = new Map<string, PluginWorkspaceSnapshot["indicator"]>();
+  for (const group of states) {
+    for (const ref of group.items)
+      statuses.set(ref.key, group.key as PluginWorkspaceSnapshot["indicator"]);
+  }
+  const collapsed = normalizeFolds(layout.collapsed, index, allProjects);
+  const list = projectSidebar({
+    index,
+    projects: visibleProjects,
+    views,
+    byCategory,
+    groups,
+    pins,
+    statuses,
+    activeHost,
+    selected: state.selected,
+    display,
+    order: layout.order,
+    collapsed,
+    expanded,
+  });
+  return {
+    ...list,
+    allProjects,
+    display,
+    labels,
+    collapsed,
+    statuses,
+    workspaces: states.flatMap((group) => group.items),
+  };
+}
+
+export function useNavigationShortcuts(
+  state: SidebarState,
+  targets: WorkspaceRef[],
+  active: boolean,
+) {
+  const [hints, setHints] = useState(false);
+  useEffect(() => watchHints(setHints), []);
+  const scope = useActionScope("categories", { active });
+  const step = (delta: number) => {
+    if (!targets.length) return;
+    const current = targets.findIndex((item) => item.key === state.selected);
+    const start = current === -1 && delta < 0 ? 0 : current;
+    state.open(targets[(start + delta + targets.length) % targets.length]);
+  };
+  useActionHandler("next", () => step(1), { scope });
+  useActionHandler("previous", () => step(-1), { scope });
+  return { scope, hints: active && hints };
 }
