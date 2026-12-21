@@ -1,8 +1,13 @@
 import { useState } from "react";
 import { Pressable, Text } from "react-native";
-import { useMutation } from "@tanstack/react-query";
+import { workspaceCategory, type Moves } from "./model";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { usePaseo, useWorkspace, type SettingsState, type WorkspaceRef } from "@getpaseo/plugin/client";
+import {
+  usePaseo,
+  useWorkspace,
+  type SettingsState,
+  type WorkspaceRef,
+} from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import type { categorySettings, Category } from "../shared/categories";
 
@@ -103,22 +108,37 @@ export function MoveDialog({
   theme,
   reference,
   categories,
+  moves,
+  previewMove,
   close,
 }: DialogProps & {
   reference: WorkspaceRef;
   categories: Category[];
+  moves: Moves;
+  previewMove: (ref: WorkspaceRef, id: string | null | undefined) => void;
 }) {
   const paseo = usePaseo();
-  const workspace = useWorkspace(reference, (w) => ({
-    name: w.title ?? w.name,
-    id: w.metadata.workspaceCategory,
-  }));
-  const current = categories.find((c) => c.id === workspace?.id)?.id ?? null;
-  const move = useMutation({
-    mutationFn: (id: string | null) =>
-      paseo.workspaces.ref(reference).setMetadata({ workspaceCategory: id }),
-    onSuccess: close,
-  });
+  const workspace = useWorkspace(reference);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ids = new Set(categories.map((category) => category.id));
+  const current = workspace && workspaceCategory(workspace, ids, moves);
+
+  async function move(id: string | null) {
+    if (!workspace || pending) return;
+    setPending(true);
+    setError(null);
+    previewMove(reference, id);
+    try {
+      await paseo.workspaces.ref(reference).setMetadata({ workspaceCategory: id });
+      close();
+    } catch (error) {
+      previewMove(reference, moves.get(reference.key));
+      setError(error instanceof Error ? error.message : String(error));
+      setPending(false);
+    }
+  }
+
   const { colors, fontSize } = theme;
   const text = { color: colors.foreground, fontSize: fontSize?.base ?? 14 };
   return (
@@ -126,21 +146,21 @@ export function MoveDialog({
       open
       title="移動先カテゴリ"
       onOpenChange={(open) => {
-        if (!open && !move.isPending) close();
+        if (!open && !pending) close();
       }}
     >
       <Modal.Content contentContainerStyle={{ padding: 16, gap: 4 }}>
         <Text numberOfLines={2} style={{ ...text, color: colors.foregroundMuted, marginBottom: 8 }}>
-          {workspace?.name}
+          {workspace ? (workspace.title ?? workspace.name) : "ワークスペースが見つかりません"}
         </Text>
-        {move.error && (
+        {error && (
           <Text accessibilityRole="alert" style={{ ...text, color: colors.statusDanger }}>
-            {move.error.message}
+            {error}
           </Text>
         )}
         {[...categories, null].map((category) => {
           const id = category?.id ?? null;
-          const selected = current === id;
+          const selected = workspace !== null && current === id;
           const title = category?.name ?? "未分類にする";
           return (
             <Pressable
@@ -148,8 +168,9 @@ export function MoveDialog({
               accessibilityRole="button"
               accessibilityLabel={title}
               accessibilityState={{ selected }}
-              disabled={move.isPending}
-              onPress={() => move.mutate(id)}
+              aria-selected={selected}
+              disabled={pending || !workspace}
+              onPress={() => move(id)}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
