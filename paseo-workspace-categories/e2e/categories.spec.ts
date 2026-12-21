@@ -30,6 +30,13 @@ async function openSidebar(page: Page, url: string) {
 
 const transparent = "rgba(0, 0, 0, 0)";
 
+async function addCategory(page: Page, name: string) {
+  await page.getByRole("button", { name: "カテゴリを追加" }).click();
+  await page.getByRole("textbox", { name: "カテゴリ名" }).fill(name);
+  await page.getByRole("button", { name: "保存" }).click();
+  await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+}
+
 async function dragOver(page: Page, source: Locator, category: Locator, steps = 12) {
   const start = await center(source);
   const end = await center(category);
@@ -71,11 +78,8 @@ test("row actions cannot start a drag and leaving a header clears the target", a
 
 test("the first mouse move can reach a header without another move before release", async ({ page, paseo }) => {
   const button = await openSidebar(page, paseo.url);
-  await button("カテゴリを追加").click();
-  await page.getByRole("textbox", { name: "カテゴリ名" }).fill("Review");
-  await button("保存").click();
+  await addCategory(page, "Review");
   const review = button("Review");
-  await expect(review).toBeVisible();
   const [category] = paseo.settings().categories;
   const row = button("Drag me");
 
@@ -93,18 +97,90 @@ test("the first mouse move can reach a header without another move before releas
   await expect.poll(() => paseo.settings().projectCategories).toEqual({});
 });
 
+test("a drag follows the header when a workspace is added above it", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Development");
+  await addCategory(page, "Review");
+  const row = button("Drag me");
+  const review = button("Review");
+  const [, category] = paseo.settings().categories;
+  await dragToHeader(page, button("example"), button("Development"));
+  await expect(button("Development").locator("../..").locator(row)).toBeVisible();
+  const before = await center(review);
+  const start = await center(row);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(start.x, start.y + 10);
+  await expect(row).toHaveCSS("opacity", "0.5");
+
+  paseo.createWorktree("incoming");
+  await expect(button("incoming")).toBeVisible();
+  const after = await center(review.getByText("Review"));
+  expect(after.y).toBeGreaterThan(before.y);
+  await page.mouse.move(before.x, before.y);
+  const header = review.locator("..");
+  await expect(header).toHaveCSS("background-color", transparent);
+  await page.mouse.move(after.x, after.y, { steps: 8 });
+  await expect(header).not.toHaveCSS("background-color", transparent);
+  await page.mouse.up();
+  await expect(review.locator("../..").locator(row)).toBeVisible();
+  await expect.poll(() => paseo.workspace().metadata.workspaceCategory).toBe(category.id);
+});
+
+test("releasing before the next drag frame uses the header under the mouse", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  await addCategory(page, "Review");
+  const review = button("Review");
+  const [category] = paseo.settings().categories;
+  const project = button("example");
+  const session = await page.context().newCDPSession(page);
+  // Electron can deliver the last movement and release in the same frame.
+  const start = await center(project);
+  const end = await center(review.getByText("Review"));
+  await session.send("Input.dispatchMouseEvent", {
+    type: "mousePressed", button: "left", buttons: 1, ...start,
+  });
+  await session.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved", buttons: 1, x: end.x, y: end.y + 24,
+  });
+  await expect(project).toHaveCSS("opacity", "0.5");
+  await expect(review.locator("..")).toHaveCSS("background-color", transparent);
+  await session.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", ...end });
+  await expect(review.locator("../..").locator(project)).toHaveAttribute("aria-expanded", "true");
+  await expect.poll(() => Object.values(paseo.settings().projectCategories)).toEqual([category.id]);
+});
+
+test("a visible header near the top of a scrolled list stays under the mouse", async ({ page, paseo }) => {
+  const button = await openSidebar(page, paseo.url);
+  for (const name of ["Development", "Review", "Testing", "Done"]) {
+    await addCategory(page, name);
+  }
+  await page.setViewportSize({ width: 1280, height: 480 });
+  const review = button("Review");
+  const [, category] = paseo.settings().categories;
+  const first = await center(button("Development"));
+  const second = await center(review);
+  await review.hover();
+  await page.mouse.wheel(0, second.y - first.y);
+  await expect.poll(async () => (await center(review)).y).toBeCloseTo(first.y, 0);
+
+  await dragOver(page, button("example"), review);
+  const title = await center(review.getByText("Review"));
+  await page.mouse.move(title.x, title.y, { steps: 12 });
+  await expect(review.locator("..")).not.toHaveCSS("background-color", transparent);
+  expect((await center(review)).y).toBeCloseTo(first.y, 0);
+  await page.mouse.up();
+  await expect.poll(() => Object.values(paseo.settings().projectCategories)).toEqual([category.id]);
+});
+
 test("mouse drags move a project, override a workspace and clear both assignments", async ({ page, paseo }) => {
   const button = await openSidebar(page, paseo.url);
   const section = (name: string) => button(name).locator("../..");
   const project = button("example");
   const row = button("Drag me");
   const before = page.url();
-  for (const name of ["Development", "Review"]) {
-    await button("カテゴリを追加").click();
-    await page.getByRole("textbox", { name: "カテゴリ名" }).fill(name);
-    await button("保存").click();
-    await expect(button(name)).toBeVisible();
-  }
+  await addCategory(page, "Development");
+  await addCategory(page, "Review");
   const [development, review] = paseo.settings().categories;
   await dragToHeader(page, project, button("Development"));
   await expect(section("Development").locator(project)).toHaveAttribute("aria-expanded", "true");
